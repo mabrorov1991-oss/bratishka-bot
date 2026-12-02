@@ -198,7 +198,8 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         chat_histories[chat_id].append(
             types.Content(role="model", parts=[types.Part.from_text(text=reply_text)])
         )
-        wants_voice = "ovoz bilan javob ber" in user_text.lower()
+        lower_text = user_text.lower()
+        wants_voice = "ovoz bilan" in lower_text or "ovozli" in lower_text
         await send_reply(update, context, reply_text, as_voice=wants_voice)
     except Exception as e:
         logger.error("Gemini API xatosi: %s", e)
