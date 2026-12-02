@@ -53,6 +53,9 @@ chat_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=10))
 # Har bir foydalanuvchi uchun daqiqasiga 5 ta xabar limiti
 user_timestamps: dict[int, deque] = defaultdict(lambda: deque(maxlen=5))
 
+# Ovozli javob yoqilgan chatlar ro'yxati
+voice_enabled_chats: set[int] = set()
+
 
 def is_rate_limited(user_id: int) -> bool:
     """Foydalanuvchi 1 daqiqada 5 tadan ko'p xabar yozganini tekshiradi."""
@@ -81,6 +84,17 @@ async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     chat_id = update.effective_chat.id
     chat_histories[chat_id].clear()
     await update.message.reply_text("Bo'ldi, bu chatdagi eski gaplarni unutdim! Yangidan boshlaymiz.")
+
+
+async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/ovoz buyrug'i: ovozli javob rejimini yoqadi yoki o'chiradi."""
+    chat_id = update.effective_chat.id
+    if chat_id in voice_enabled_chats:
+        voice_enabled_chats.remove(chat_id)
+        await update.message.reply_text("Ovozli rejim o'chirildi. Endi matn bilan javob beraman.")
+    else:
+        voice_enabled_chats.add(chat_id)
+        await update.message.reply_text("Ovozli rejim yoqildi! Endi ovozli xabar bilan javob beraman.")
 
 
 async def text_to_speech(text: str) -> bytes | None:
@@ -199,7 +213,11 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             types.Content(role="model", parts=[types.Part.from_text(text=reply_text)])
         )
         lower_text = user_text.lower()
-        wants_voice = "ovoz bilan" in lower_text or "ovozli" in lower_text
+        wants_voice = (
+            chat_id in voice_enabled_chats
+            or "ovoz bilan" in lower_text
+            or "ovozli" in lower_text
+        )
         await send_reply(update, context, reply_text, as_voice=wants_voice)
     except Exception as e:
         logger.error("Gemini API xatosi: %s", e)
@@ -212,6 +230,7 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("tozala", clear_command))
+    app.add_handler(CommandHandler("ovoz", voice_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(
         MessageHandler(
