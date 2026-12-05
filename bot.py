@@ -1,98 +1,160 @@
 import os
 import time
 import logging
+import sqlite3
+import threading
 from io import BytesIO
 from collections import defaultdict, deque
+from datetime import datetime, timedelta
+from urllib.parse import quote
 import httpx
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
-from telegram import Update
+from telegram import (
+    Update,
+    BotCommand,
+    MenuButtonCommands,
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+)
 from telegram.constants import ChatType
 from telegram.ext import (
     Application,
     CommandHandler,
     ContextTypes,
     MessageHandler,
+    CallbackQueryHandler,
     filters,
 )
 
-# Loglarni sozlash (xatolarni ko'rib turish uchun)
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-# .env faylidan maxfiy kalitlarni yuklaymiz
 load_dotenv()
 TELEGRAM_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
 
-# Zaxira AI xizmatlari (Gemini limiti tugasa avtomatik o'tiladi)
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 
 if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
-    raise ValueError(
-        "XATO: .env faylida TELEGRAM_BOT_TOKEN yoki GEMINI_API_KEY topilmadi!"
-    )
+    raise ValueError("XATO: .env faylida TELEGRAM_BOT_TOKEN yoki GEMINI_API_KEY topilmadi!")
 
-# persona.txt faylidan bot xarakterini o'qiymiz
 with open("persona.txt", "r", encoding="utf-8") as f:
     PERSONA = f.read().strip()
 
-# Gemini API mijozini yaratamiz (system_instruction uchun v1beta kerak)
-gemini_client = genai.Client(
-    api_key=GEMINI_API_KEY,
-    http_options={"api_version": "v1beta"},
-)
+gemini_client = genai.Client(api_key=GEMINI_API_KEY, http_options={"api_version": "v1beta"})
 MODEL_ID = "gemini-2.5-flash"
 
-# Zaxira AI providerlari (kalit mavjud bo'lsagina ishlaydi).
-# Har biri OpenAI bilan mos /chat/completions API'ga ega.
 FALLBACK_PROVIDERS = [
-    {
-        "name": "Groq",
-        "base_url": "https://api.groq.com/openai/v1",
-        "api_key": GROQ_API_KEY,
-        "model": "llama-3.3-70b-versatile",
-    },
-    {
-        "name": "OpenAI",
-        "base_url": "https://api.openai.com/v1",
-        "api_key": OPENAI_API_KEY,
-        "model": "gpt-4o-mini",
-    },
-    {
-        "name": "OpenRouter",
-        "base_url": "https://api.openrouter.ai/api/v1",
-        "api_key": OPENROUTER_API_KEY,
-        "model": "google/gemini-2.0-flash-001",
-    },
+    {"name": "Groq", "base_url": "https://api.groq.com/openai/v1", "api_key": GROQ_API_KEY, "model": "llama-3.3-70b-versatile"},
+    {"name": "OpenAI", "base_url": "https://api.openai.com/v1", "api_key": OPENAI_API_KEY, "model": "gpt-4o-mini"},
+    {"name": "OpenRouter", "base_url": "https://api.openrouter.ai/api/v1", "api_key": OPENROUTER_API_KEY, "model": "google/gemini-2.0-flash-001"},
 ]
 
-# Har bir chat uchun oxirgi 10 ta xabarni saqlaydigan xotira
-chat_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=10))
+# ---- Ma'lumotlar bazasi (SQLite) ----
+DB_PATH = "bratishka.db"
+db_lock = threading.Lock()
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+conn.row_factory = sqlite3.Row
+with db_lock:
+    conn.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER, role TEXT, content TEXT, ts REAL
+        );
+        CREATE TABLE IF NOT EXISTS expenses (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER, amount REAL, category TEXT, ts REAL
+        );
+        CREATE TABLE IF NOT EXISTS reminders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER, text TEXT, due REAL
+        );
+        CREATE TABLE IF NOT EXISTS settings (
+            chat_id INTEGER PRIMARY KEY, lang TEXT
+        );
+        """
+    )
+    conn.commit()
 
-# Har bir foydalanuvchi uchun daqiqasiga 5 ta xabar limiti
+# ---- Xotira (DB'dan yuklanadi) ----
+chat_histories: dict[int, deque] = {}
 user_timestamps: dict[int, deque] = defaultdict(lambda: deque(maxlen=5))
-
-# Ovozli javob yoqilgan chatlar ro'yxati
 voice_enabled_chats: set[int] = set()
-
-# Google qidiruv (web) yoqilgan chatlar ro'yxati
 google_enabled_chats: set[int] = set()
+last_bot_message: dict[int, int] = {}
+
+LANG_DIRECTIVE = {
+    "uz": "Foydalanuvchiga o'zbek tilida (lotin yozuvida) javob ber.",
+    "ru": "Отвечай пользователю на русском языке.",
+    "en": "Reply to the user in English.",
+}
+LANG_NAME = {"uz": "O'zbek", "ru": "Rus", "en": "Ingliz"}
+
+
+def get_lang(chat_id: int) -> str:
+    with db_lock:
+        row = conn.execute("SELECT lang FROM settings WHERE chat_id=?", (chat_id,)).fetchone()
+    return row["lang"] if row and row["lang"] else "uz"
+
+
+def set_lang(chat_id: int, lang: str) -> None:
+    with db_lock:
+        conn.execute(
+            "INSERT INTO settings(chat_id, lang) VALUES(?,?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET lang=excluded.lang",
+            (chat_id, lang),
+        )
+        conn.commit()
+
+
+def build_system_instruction(chat_id: int) -> str:
+    return PERSONA + "\n" + LANG_DIRECTIVE.get(get_lang(chat_id), LANG_DIRECTIVE["uz"])
+
+
+def get_history(chat_id: int) -> deque:
+    if chat_id in chat_histories:
+        return chat_histories[chat_id]
+    with db_lock:
+        rows = conn.execute(
+            "SELECT role, content FROM history WHERE chat_id=? ORDER BY id DESC LIMIT 10",
+            (chat_id,),
+        ).fetchall()
+    dq: deque = deque(maxlen=10)
+    for row in reversed(rows):
+        dq.append(types.Content(role=row["role"], parts=[types.Part.from_text(text=row["content"])]))
+    chat_histories[chat_id] = dq
+    return dq
+
+
+def add_history(chat_id: int, role: str, content: str) -> None:
+    dq = get_history(chat_id)
+    dq.append(types.Content(role=role, parts=[types.Part.from_text(text=content)]))
+    with db_lock:
+        conn.execute(
+            "INSERT INTO history(chat_id, role, content, ts) VALUES(?,?,?,?)",
+            (chat_id, role, content, time.time()),
+        )
+        conn.execute(
+            "DELETE FROM history WHERE chat_id=? AND id NOT IN "
+            "(SELECT id FROM history WHERE chat_id=? ORDER BY id DESC LIMIT 10)",
+            (chat_id, chat_id),
+        )
+        conn.commit()
 
 
 def is_rate_limited(user_id: int) -> bool:
-    """Foydalanuvchi 1 daqiqada 5 tadan ko'p xabar yozganini tekshiradi."""
     now = time.time()
     timestamps = user_timestamps[user_id]
-    # 60 soniyadan eski vaqtlarni o'chiramiz
     while timestamps and now - timestamps[0] > 60:
         timestamps.popleft()
     if len(timestamps) >= 5:
@@ -101,100 +163,152 @@ def is_rate_limited(user_id: int) -> bool:
     return False
 
 
-async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/start buyrug'iga javob."""
-    await update.message.reply_text(
-        "Salom! Men Bratishkaman — sening AI yordamching. "
-        "Savoling bo'lsa yozaver, qo'ldan kelgancha yordam beraman!\n\n"
-        "Suhbat tarixini tozalash uchun /tozala buyruqini yubor.\n"
-        "Ovozli javob uchun /ovoz.\n"
-        "Internetdan (Google/YouTube) qidirish uchun /google, o'chirish uchun /nogoogle."
-    )
-
-
-async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/tozala buyrug'i: shu chat xotirasini tozalaydi."""
-    chat_id = update.effective_chat.id
-    chat_histories[chat_id].clear()
-    await update.message.reply_text("Bo'ldi, bu chatdagi eski gaplarni unutdim! Yangidan boshlaymiz.")
-
-
-async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/ovoz buyrug'i: ovozli javob rejimini yoqadi yoki o'chiradi."""
-    chat_id = update.effective_chat.id
-    if chat_id in voice_enabled_chats:
-        voice_enabled_chats.remove(chat_id)
-        await update.message.reply_text("Ovozli rejim o'chirildi. Endi matn bilan javob beraman.")
-    else:
-        voice_enabled_chats.add(chat_id)
-        await update.message.reply_text("Ovozli rejim yoqildi! Endi ovozli xabar bilan javob beraman.")
-
-
-async def google_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/google buyrug'i: web qidiruv (Google Search) rejimini yoqadi."""
-    chat_id = update.effective_chat.id
-    google_enabled_chats.add(chat_id)
-    await update.message.reply_text("Web qidiruv yoqildi! Endi internetdan ham qidirib javob beraman.")
-
-
-async def nogoogle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """/nogoogle buyrug'i: web qidiruv rejimini o'chiradi."""
-    chat_id = update.effective_chat.id
-    google_enabled_chats.discard(chat_id)
-    await update.message.reply_text("Web qidiruv o'chirildi.")
-
-
+# ---- AI ----
 async def call_fallback_ai(chat_id: int) -> str | None:
-    """Gemini ishlamasa, zaxira AI providerlarini ketma-ket sinaydi."""
-    # Gemini xotirasini OpenAI formatiga o'giramiz
-    messages = [{"role": "system", "content": PERSONA}]
-    for item in chat_histories[chat_id]:
+    messages = [{"role": "system", "content": build_system_instruction(chat_id)}]
+    for item in get_history(chat_id):
         role = "assistant" if item.role == "model" else "user"
         text = "".join(part.text or "" for part in (item.parts or []))
         messages.append({"role": role, "content": text})
-
     for provider in FALLBACK_PROVIDERS:
         if not provider["api_key"]:
             continue
         url = provider["base_url"].rstrip("/") + "/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {provider['api_key']}",
-            "Content-Type": "application/json",
-        }
+        headers = {"Authorization": f"Bearer {provider['api_key']}", "Content-Type": "application/json"}
         payload = {"model": provider["model"], "messages": messages}
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 resp = await client.post(url, headers=headers, json=payload)
                 if resp.status_code == 200:
-                    data = resp.json()
-                    content = data["choices"][0]["message"]["content"]
+                    content = resp.json()["choices"][0]["message"]["content"]
                     if content:
                         logger.info("Zaxira AI (%s) ishladi", provider["name"])
                         return content
-                logger.error(
-                    "%s xatosi (%s): %s",
-                    provider["name"],
-                    resp.status_code,
-                    resp.text[:300],
-                )
+                logger.error("%s xatosi (%s): %s", provider["name"], resp.status_code, resp.text[:300])
         except Exception as e:
             logger.error("%s ulanish xatosi: %s", provider["name"], e)
     return None
 
 
+async def ask_ai(chat_id: int, prompt: str) -> str:
+    """Umumiy AI savol (buyruqlar uchun) — Gemini, so'ng zaxira."""
+    try:
+        resp = gemini_client.models.generate_content(
+            model=MODEL_ID,
+            contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
+            config=types.GenerateContentConfig(system_instruction=build_system_instruction(chat_id)),
+        )
+        if resp.text:
+            return resp.text
+    except Exception as e:
+        logger.error("Gemini (buyruq) xatosi: %s", e)
+    return await call_fallback_ai(chat_id) or "hozir javob bera olmadim"
+
+
+# ---- Bepul tashqi API'lar ----
+async def get_weather(city: str) -> str | None:
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            g = await c.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": city, "count": 1, "language": "en", "format": "json"},
+            )
+            results = g.json().get("results")
+            if not results:
+                return None
+            loc = results[0]
+            w = await c.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params={"latitude": loc["latitude"], "longitude": loc["longitude"], "current_weather": True},
+            )
+            cw = w.json().get("current_weather", {})
+            return f"{loc['name']}: {cw.get('temperature')}°C, shamol {cw.get('windspeed')} km/soat"
+    except Exception as e:
+        logger.error("Ob-havo xatosi: %s", e)
+        return None
+
+
+async def get_currency() -> str:
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            r = await c.get("https://open.er-api.com/v6/latest/USD")
+            rates = r.json().get("rates", {})
+            uzs = rates.get("UZS")
+            eur = rates.get("EUR")
+            rub = rates.get("RUB")
+            if not uzs:
+                return "valyuta ma'lumotini olmadim"
+            eur_uzs = uzs / eur if eur else 0
+            rub_uzs = uzs / rub if rub else 0
+            return (
+                f"1 USD = {uzs:.2f} UZS\n"
+                f"1 EUR = {eur_uzs:.2f} UZS\n"
+                f"1 RUB = {rub_uzs:.2f} UZS"
+            )
+    except Exception as e:
+        logger.error("Valyuta xatosi: %s", e)
+        return "valyuta ma'lumotini olmadim"
+
+
+async def get_prayer_times(city: str) -> str | None:
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            r = await c.get(
+                "https://api.aladhan.com/v1/timingsByCity",
+                params={"city": city, "country": "Uzbekistan", "method": 3},
+            )
+            t = r.json()["data"]["timings"]
+            return (
+                f"{city} namoz vaqtlari:\n"
+                f"Bomdod {t['Fajr']}\nQuyosh {t['Sunrise']}\nPeshin {t['Dhuhr']}\n"
+                f"Asr {t['Asr']}\nMagrib {t['Maghrib']}\nIshoning {t['Isha']}"
+            )
+    except Exception as e:
+        logger.error("Namoz vaqtlari xatosi: %s", e)
+        return None
+
+
+async def generate_image(prompt: str) -> bytes | None:
+    try:
+        url = f"https://image.pollinations.ai/prompt/{quote(prompt)}?width=1024&height=1024&nologo=true"
+        async with httpx.AsyncClient(timeout=120.0) as c:
+            r = await c.get(url)
+            if r.status_code == 200:
+                return r.content
+            logger.error("Rasm xatosi (%s)", r.status_code)
+    except Exception as e:
+        logger.error("Rasm yaratish xatosi: %s", e)
+    return None
+
+
+# ---- Yordamchi ----
+def is_group(chat_type: str) -> bool:
+    return chat_type in (ChatType.GROUP, ChatType.SUPERGROUP)
+
+
+async def send_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, as_voice: bool = False):
+    message = update.effective_message
+    if as_voice:
+        audio_bytes = await text_to_speech(text)
+        if audio_bytes:
+            voice_file = BytesIO(audio_bytes)
+            voice_file.name = "bratishka.mp3"
+            if update.business_message and message.business_connection_id:
+                return await context.bot.send_voice(chat_id=update.effective_chat.id, voice=voice_file, business_connection_id=message.business_connection_id)
+            else:
+                return await message.reply_voice(voice=voice_file)
+    if update.business_message and message.business_connection_id:
+        return await context.bot.send_message(chat_id=update.effective_chat.id, text=text, business_connection_id=message.business_connection_id)
+    else:
+        return await message.reply_text(text)
+
+
 async def text_to_speech(text: str) -> bytes | None:
-    """ElevenLabs orqali matnni ovozga (mp3) aylantiradi."""
     if not ELEVENLABS_API_KEY:
         return None
     url = f"https://api.elevenlabs.io/v1/text-to-speech/{ELEVENLABS_VOICE_ID}"
-    headers = {
-        "xi-api-key": ELEVENLABS_API_KEY,
-        "Content-Type": "application/json",
-    }
-    payload = {
-        "text": text,
-        "model_id": "eleven_multilingual_v2",
-    }
+    headers = {"xi-api-key": ELEVENLABS_API_KEY, "Content-Type": "application/json"}
+    payload = {"text": text, "model_id": "eleven_multilingual_v2"}
     try:
         async with httpx.AsyncClient(timeout=30.0) as client:
             resp = await client.post(url, headers=headers, json=payload)
@@ -206,60 +320,351 @@ async def text_to_speech(text: str) -> bytes | None:
     return None
 
 
-async def send_reply(
-    update: Update,
-    context: ContextTypes.DEFAULT_TYPE,
-    text: str,
-    as_voice: bool = False,
-) -> None:
-    """Oddiy va Business chatlarga matn yoki ovozli javob yuboradi."""
-    message = update.effective_message
-    if as_voice:
-        audio_bytes = await text_to_speech(text)
-        if audio_bytes:
-            voice_file = BytesIO(audio_bytes)
-            voice_file.name = "bratishka.mp3"
-            if update.business_message and message.business_connection_id:
-                await context.bot.send_voice(
-                    chat_id=update.effective_chat.id,
-                    voice=voice_file,
-                    business_connection_id=message.business_connection_id,
-                )
-            else:
-                await message.reply_voice(voice=voice_file)
-            return
+def main_menu_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("Qidiruv", callback_data="menu:search"), InlineKeyboardButton("Ovoz", callback_data="menu:voice")],
+            [InlineKeyboardButton("Til", callback_data="menu:lang"), InlineKeyboardButton("Yordam", callback_data="menu:help")],
+        ]
+    )
 
-    if update.business_message and message.business_connection_id:
-        await context.bot.send_message(
-            chat_id=update.effective_chat.id,
-            text=text,
-            business_connection_id=message.business_connection_id,
+
+# ---- Buyruqlar ----
+async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = (
+        "Salom! Men Bratishkaman — AI yordamching.\n\n"
+        "Quyidagi buyruqlardan foydalanishing mumkin:\n"
+        "/google — internetdan qidirish\n/nogoogle — qidiruvni o'chirish\n"
+        "/ovoz — ovozli javob\n/til — tanlangan til (uz, ru, en)\n"
+        "/havo <shahar> — ob-havo\n/valyuta — valyuta kursi\n"
+        "/namoz <shahar> — namoz vaqtlari\n/duo — duo\n"
+        "/post <mavzu> — post matni\n/rastm <tavsif> — rasm yaratish\n"
+        "/video-idea — video syujet\n/caption — rasm izohi\n"
+        "/so'rov — so'rovnoma (poll)\n/tabrik — tabrik yozish\n"
+        "/eslatma <vaqt> <ish> — eslatma\n/bugun — bugungi reja\n"
+        "/hisob — xarajatlar\n/tanlov — maslahat\n"
+        "/o'chir — oxirgi javobni o'chirish\n/tozala — xotirani tozalash\n\n"
+        "Pastdagi tugmalar orqali ham foydalanishing mumkin."
+    )
+    await update.message.reply_text(text, reply_markup=main_menu_keyboard())
+
+
+async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    query = update.callback_query
+    await query.answer()
+    action = query.data.split(":", 1)[1]
+    chat_id = update.effective_chat.id
+    if action == "search":
+        google_enabled_chats.add(chat_id)
+        await query.edit_message_text("Web qidiruv yoqildi! Endi /google yoqilgan holatda savol yoz.")
+    elif action == "voice":
+        if chat_id in voice_enabled_chats:
+            voice_enabled_chats.remove(chat_id)
+            await query.edit_message_text("Ovozli rejim o'chirildi.")
+        else:
+            voice_enabled_chats.add(chat_id)
+            await query.edit_message_text("Ovozli rejim yoqildi!")
+    elif action == "lang":
+        cur = get_lang(chat_id)
+        nxt = {"uz": "ru", "ru": "en", "en": "uz"}[cur]
+        set_lang(chat_id, nxt)
+        await query.edit_message_text(f"Til o'zgartirildi: {LANG_NAME[nxt]}")
+    elif action == "help":
+        await query.edit_message_text(
+            "Buyruqlar: /google /nogoogle /ovoz /til /havo /valyuta /namoz /duo "
+            "/post /rastm /video-idea /caption /so'rov /tabrik /eslatma /bugun /hisob /tanlov /o'chir /tozala"
         )
+
+
+async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    chat_histories.pop(chat_id, None)
+    with db_lock:
+        conn.execute("DELETE FROM history WHERE chat_id=?", (chat_id,))
+        conn.commit()
+    await update.message.reply_text("Bo'ldi, bu chatdagi eski gaplarni unutdim!")
+
+
+async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    if chat_id in voice_enabled_chats:
+        voice_enabled_chats.remove(chat_id)
+        await update.message.reply_text("Ovozli rejim o'chirildi.")
     else:
-        await message.reply_text(text)
+        voice_enabled_chats.add(chat_id)
+        await update.message.reply_text("Ovozli rejim yoqildi!")
 
 
+async def google_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    google_enabled_chats.add(update.effective_chat.id)
+    await update.message.reply_text("Web qidiruv yoqildi!")
+
+
+async def nogoogle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    google_enabled_chats.discard(update.effective_chat.id)
+    await update.message.reply_text("Web qidiruv o'chirildi.")
+
+
+async def lang_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    if not context.args:
+        await update.message.reply_text(f"Hozirgi til: {LANG_NAME[get_lang(chat_id)]}\n/til uz yoki /til ru yoki /til en")
+        return
+    lang = context.args[0].lower()
+    if lang not in LANG_DIRECTIVE:
+        await update.message.reply_text("Mavjud tillar: uz, ru, en")
+        return
+    set_lang(chat_id, lang)
+    await update.message.reply_text(f"Til o'zgartirildi: {LANG_NAME[lang]}")
+
+
+async def weather_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("/havo Toshkent")
+        return
+    city = " ".join(context.args)
+    info = await get_weather(city)
+    await update.message.reply_text(info or "shahar topilmadi")
+
+
+async def currency_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await update.message.reply_text(await get_currency())
+
+
+async def prayer_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("/namoz Toshkent")
+        return
+    city = " ".join(context.args)
+    info = await get_prayer_times(city)
+    await update.message.reply_text(info or "ma'lumot topilmadi")
+
+
+DUOS = [
+    "Ey Robbimiz! Dunyoda ham, oxiratda ham yaxshilik ato et, do'zonx azobidan saqla. (Baqara 201)",
+    "Ey Robbim! Menga hikmat ato et va meni solihlar zinasiga qo'sh. (Naml 27)",
+    "Ey Robbim! Men o'zimga zug'lat etilgan ishlarda xatoga yo'l qo'ysam, meni kechir. (Baqara 286)",
+    "Ey Robbimiz! Bizga sabr ato et, oyoqlarimizni mahkam qil va kofir qawmga qarshi bizga yordam ber. (Baqara 286)",
+]
+
+
+async def duo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    import random
+    await update.message.reply_text(random.choice(DUOS))
+
+
+async def post_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    topic = " ".join(context.args) or "umumiy mavzu"
+    text = await ask_ai(update.effective_chat.id, f"{topic} haqida Instagram/Telegram uchun qisqa, jozibali post yoz, oxirida 5 ta mos hashtag qo'sh.")
+    await update.message.reply_text(text)
+
+
+async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    prompt = " ".join(context.args)
+    if not prompt:
+        await update.message.reply_text("/rastm quyosh botgan tog' manzarasi")
+        return
+    await update.message.reply_text("rasm chizilyapti, biroz kuting...")
+    img = await generate_image(prompt)
+    if img:
+        await update.message.reply_photo(BytesIO(img))
+    else:
+        await update.message.reply_text("rasm yaratib bo'lmadi")
+
+
+async def video_idea_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = await ask_ai(update.effective_chat.id, "YouTube/TikTok uchun qiziqarli video syujet (g'oya, syujet, 3 ta bosqich) yoz.")
+    await update.message.reply_text(text)
+
+
+async def caption_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.effective_message
+    reply = msg.reply_to_message
+    if reply and reply.photo:
+        await msg.reply_text("izoh yozilyapti...")
+        try:
+            file = await context.bot.get_file(reply.photo[-1].file_id)
+            buf = BytesIO()
+            await file.download_to_memory(buf)
+            image_part = types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
+            resp = gemini_client.models.generate_content(
+                model=MODEL_ID,
+                contents=[types.Content(role="user", parts=[image_part, types.Part.from_text(text="Bu rasm uchun qisqa, qiziqarli izoh yoz.")])],
+            )
+            await msg.reply_text(resp.text or "izoh topilmadi")
+        except Exception as e:
+            logger.error("Caption xatosi: %s", e)
+            await msg.reply_text("izoh yozib bo'lmadi")
+    else:
+        text = await ask_ai(update.effective_chat.id, "Bitta rasm uchun qisqa, qiziqarli caption yoz.")
+        await msg.reply_text(text)
+
+
+async def poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await update.message.reply_text("/so'rov Savol?; Variant1; Variant2; Variant3")
+        return
+    raw = " ".join(context.args)
+    parts = [p.strip() for p in raw.split(";") if p.strip()]
+    question = parts[0]
+    options = parts[1:]
+    if len(options) < 2:
+        await update.message.reply_text("kamida 2 ta variant kerak: /so'rov Savol?; Ha; Yo'q")
+        return
+    await context.bot.send_poll(chat_id=update.effective_chat.id, question=question, options=options, is_anonymous=False)
+
+
+async def tabrik_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    name = " ".join(context.args) or "do'stingiz"
+    text = await ask_ai(update.effective_chat.id, f"{name} uchun iliq, samimiy tug'ilgan kun tabrigi yoz (o'zbekcha).")
+    await update.message.reply_text(text)
+
+
+def parse_due(token: str) -> float | None:
+    now = datetime.now()
+    token = token.strip().lower()
+    try:
+        if token.endswith("m") or token.endswith("min"):
+            n = int(token.rstrip("min"))
+            return (now + timedelta(minutes=n)).timestamp()
+        if token.endswith("h") or token.endswith("soat"):
+            n = int(token.rstrip("soat"))
+            return (now + timedelta(hours=n)).timestamp()
+        if token.endswith("d") or token.endswith("kun"):
+            n = int(token.rstrip("kun"))
+            return (now + timedelta(days=n)).timestamp()
+        if ":" in token:
+            hh, mm = map(int, token.split(":"))
+            target = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if target < now:
+                target += timedelta(days=1)
+            return target.timestamp()
+    except Exception:
+        return None
+    return None
+
+
+async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
+    data = context.job.data
+    try:
+        await context.bot.send_message(chat_id=data["chat_id"], text=f"Eslatma: {data['text']}")
+    except Exception as e:
+        logger.error("Eslatma yuborish xatosi: %s", e)
+
+
+async def reminder_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if len(context.args) < 2:
+        await update.message.reply_text("/eslatma 30m suv ichish  yoki  /eslatma 10:30 uchrashuv")
+        return
+    token = context.args[0]
+    text = " ".join(context.args[1:])
+    due = parse_due(token)
+    if not due:
+        await update.message.reply_text("vaqt tushunilmadi. Misol: 30m, 2h, 10:30")
+        return
+    chat_id = update.effective_chat.id
+    with db_lock:
+        conn.execute("INSERT INTO reminders(chat_id, text, due) VALUES(?,?,?)", (chat_id, text, due))
+        conn.commit()
+    delay = max(1.0, due - time.time())
+    context.job_queue.run_once(reminder_job, delay, data={"chat_id": chat_id, "text": text}, name=f"rem_{chat_id}_{due}")
+    when = datetime.fromtimestamp(due).strftime("%H:%M")
+    await update.message.reply_text(f"Eslatma qo'yildi: {when} — {text}")
+
+
+async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    now = datetime.now()
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    end = start + 86400
+    with db_lock:
+        rems = conn.execute("SELECT text, due FROM reminders WHERE chat_id=? AND due>=? AND due<? ORDER BY due", (chat_id, start, end)).fetchall()
+        exp = conn.execute("SELECT amount, category FROM expenses WHERE chat_id=? AND ts>=? AND ts<?", (chat_id, start, end)).fetchall()
+    lines = [f"Bugun: {now.strftime('%d.%m.%Y')}"]
+    if rems:
+        lines.append("Eslatmalar:")
+        for r in rems:
+            lines.append(f"  {datetime.fromtimestamp(r['due']).strftime('%H:%M')} — {r['text']}")
+    if exp:
+        total = sum(e["amount"] for e in exp)
+        lines.append(f"Xarajat: {total:.2f} so'm ({len(exp)} ta)")
+    if len(lines) == 1:
+        lines.append("Bugun reja bo'sh.")
+    await update.message.reply_text("\n".join(lines))
+
+
+async def expense_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    if not context.args:
+        now = datetime.now()
+        start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with db_lock:
+            rows = conn.execute("SELECT amount, category FROM expenses WHERE chat_id=? AND ts>=? ORDER BY ts DESC", (chat_id, start)).fetchall()
+        if not rows:
+            await update.message.reply_text("Bugun xarajat yo'q. /hisob 15000 ovqat")
+            return
+        total = sum(r["amount"] for r in rows)
+        lines = [f"Bugungi xarajatlar ({len(rows)} ta):"]
+        for r in rows[:10]:
+            lines.append(f"  {r['amount']:.0f} — {r['category']}")
+        lines.append(f"Jami: {total:.0f} so'm")
+        await update.message.reply_text("\n".join(lines))
+        return
+    try:
+        amount = float(context.args[0])
+    except ValueError:
+        await update.message.reply_text(" /hisob 15000 ovqat")
+        return
+    category = " ".join(context.args[1:]) or "umumiy"
+    with db_lock:
+        conn.execute("INSERT INTO expenses(chat_id, amount, category, ts) VALUES(?,?,?,?)", (chat_id, amount, category, time.time()))
+        conn.commit()
+    await update.message.reply_text(f"Yozildi: {amount:.0f} so'm — {category}")
+
+
+async def choice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = " ".join(context.args) or "qaysi birini tanlash kerak"
+    text = await ask_ai(update.effective_chat.id, f"Foydalanuvchi tanlay olmayapti: {q}. Qisqa, amaliy maslahat ber.")
+    await update.message.reply_text(text)
+
+
+async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    msg_id = last_bot_message.get(chat_id)
+    if not msg_id:
+        await update.message.reply_text("o'chiradigan javob topilmadi")
+        return
+    try:
+        await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
+        last_bot_message.pop(chat_id, None)
+    except Exception as e:
+        logger.error("O'chirish xatosi: %s", e)
+        await update.message.reply_text("o'chirib bo'lmadi")
+
+
+async def edit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    msg_id = last_bot_message.get(chat_id)
+    if not msg_id or not context.args:
+        await update.message.reply_text("/tahrir yangi matn")
+        return
+    try:
+        await context.bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=" ".join(context.args))
+    except Exception as e:
+        logger.error("Tahrirlash xatosi: %s", e)
+        await update.message.reply_text("tahrirlab bo'lmadi")
+
+
+# ---- Asosiy xabar ----
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Oddiy matnli xabarlarni (va Business xabarlarni) qayta ishlaydi."""
     message = update.effective_message
     if not message or not message.text:
         return
-
-    logger.info(
-        "Xabar keldi (business=%s): %s",
-        bool(update.business_message),
-        message.text,
-    )
-
-    # O'zimiz yuborgan business xabarlarga bot qayta javob bermasligi uchun
     if update.business_message and message.from_user and message.from_user.is_bot:
         return
-
     chat_type = update.effective_chat.type
     bot_username = context.bot.username
-
-    # Guruhda faqat @mention yoki reply bo'lganda javob beramiz
-    if chat_type in (ChatType.GROUP, ChatType.SUPERGROUP):
+    if is_group(chat_type):
         is_mentioned = f"@{bot_username}" in message.text if bot_username else False
         is_reply_to_bot = (
             message.reply_to_message is not None
@@ -268,85 +673,107 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         )
         if not (is_mentioned or is_reply_to_bot):
             return
-
     user_id = update.effective_user.id
     if is_rate_limited(user_id):
         await send_reply(update, context, "sekinroq, bratishka ham dam olsin")
         return
-
     chat_id = update.effective_chat.id
     user_text = message.text
     if bot_username:
         user_text = user_text.replace(f"@{bot_username}", "").strip()
 
-    # Foydalanuvchi xabarini xotiraga qo'shamiz
-    chat_histories[chat_id].append(
-        types.Content(role="user", parts=[types.Part.from_text(text=user_text)])
-    )
-
+    add_history(chat_id, "user", user_text)
     try:
-        config_kwargs = {"system_instruction": PERSONA}
+        config_kwargs = {"system_instruction": build_system_instruction(chat_id)}
         if chat_id in google_enabled_chats:
             config_kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
-
         response = gemini_client.models.generate_content(
             model=MODEL_ID,
-            contents=list(chat_histories[chat_id]),
+            contents=list(get_history(chat_id)),
             config=types.GenerateContentConfig(**config_kwargs),
         )
         reply_text = response.text
         if not reply_text:
-            # Gemini limiti/javobi bo'sh bo'lsa — zaxira AI'ga o'tamiz
             reply_text = await call_fallback_ai(chat_id)
         if not reply_text:
             reply_text = "Nima deyishni ham bilmay qoldim..."
-        # Bot javobini ham xotiraga saqlaymiz
-        chat_histories[chat_id].append(
-            types.Content(role="model", parts=[types.Part.from_text(text=reply_text)])
-        )
+        add_history(chat_id, "model", reply_text)
         lower_text = user_text.lower()
-        wants_voice = (
-            chat_id in voice_enabled_chats
-            or "ovoz bilan" in lower_text
-            or "ovozli" in lower_text
-        )
-        await send_reply(update, context, reply_text, as_voice=wants_voice)
+        wants_voice = chat_id in voice_enabled_chats or "ovoz bilan" in lower_text or "ovozli" in lower_text
+        sent = await send_reply(update, context, reply_text, as_voice=wants_voice)
+        if sent and not wants_voice:
+            last_bot_message[chat_id] = sent.message_id
     except Exception as e:
         logger.error("Gemini API xatosi: %s", e)
-        # Gemini butunlay ishlamasa ham zaxira AI'ni sinab ko'ramiz
         reply_text = await call_fallback_ai(chat_id)
         if reply_text:
-            chat_histories[chat_id].append(
-                types.Content(role="model", parts=[types.Part.from_text(text=reply_text)])
-            )
+            add_history(chat_id, "model", reply_text)
             lower_text = user_text.lower()
-            wants_voice = (
-                chat_id in voice_enabled_chats
-                or "ovoz bilan" in lower_text
-                or "ovozli" in lower_text
-            )
-            await send_reply(update, context, reply_text, as_voice=wants_voice)
+            wants_voice = chat_id in voice_enabled_chats or "ovoz bilan" in lower_text or "ovozli" in lower_text
+            sent = await send_reply(update, context, reply_text, as_voice=wants_voice)
+            if sent and not wants_voice:
+                last_bot_message[chat_id] = sent.message_id
         else:
             await send_reply(update, context, "hozir charchadim, birozdan keyin yozing")
 
 
-def main() -> None:
-    """Botni ishga tushirish."""
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+async def post_init(app: Application) -> None:
+    await app.bot.set_my_commands(
+        [
+            BotCommand("start", "Bosh menyu"),
+            BotCommand("google", "Web qidiruvni yoqish"),
+            BotCommand("nogoogle", "Web qidiruvni o'chirish"),
+            BotCommand("ovoz", "Ovozli javob"),
+            BotCommand("til", "Tilni tanlash (uz/ru/en)"),
+            BotCommand("havo", "Ob-havo"),
+            BotCommand("valyuta", "Valyuta kursi"),
+            BotCommand("namoz", "Namoz vaqtlari"),
+            BotCommand("duo", "Duo"),
+            BotCommand("post", "Post matni"),
+            BotCommand("rastm", "Rasm yaratish"),
+            BotCommand("video_idea", "Video syujet"),
+            BotCommand("caption", "Rasm izohi"),
+            BotCommand("so'rov", "So'rovnoma"),
+            BotCommand("tabrik", "Tabrik yozish"),
+            BotCommand("eslatma", "Eslatma qo'yish"),
+            BotCommand("bugun", "Bugungi reja"),
+            BotCommand("hisob", "Xarajatlar"),
+            BotCommand("tanlov", "Maslahat"),
+            BotCommand("o'chir", "Oxirgi javobni o'chirish"),
+            BotCommand("tozala", "Xotirani tozalash"),
+        ]
+    )
+    await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
+
+def main() -> None:
+    app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("tozala", clear_command))
     app.add_handler(CommandHandler("ovoz", voice_command))
     app.add_handler(CommandHandler("google", google_command))
     app.add_handler(CommandHandler("nogoogle", nogoogle_command))
+    app.add_handler(CommandHandler("til", lang_command))
+    app.add_handler(CommandHandler("havo", weather_command))
+    app.add_handler(CommandHandler("valyuta", currency_command))
+    app.add_handler(CommandHandler("namoz", prayer_command))
+    app.add_handler(CommandHandler("duo", duo_command))
+    app.add_handler(CommandHandler("post", post_command))
+    app.add_handler(CommandHandler("rastm", image_command))
+    app.add_handler(CommandHandler("video_idea", video_idea_command))
+    app.add_handler(CommandHandler("video-idea", video_idea_command))
+    app.add_handler(CommandHandler("caption", caption_command))
+    app.add_handler(CommandHandler("so'rov", poll_command))
+    app.add_handler(CommandHandler("tabrik", tabrik_command))
+    app.add_handler(CommandHandler("eslatma", reminder_command))
+    app.add_handler(CommandHandler("bugun", today_command))
+    app.add_handler(CommandHandler("hisob", expense_command))
+    app.add_handler(CommandHandler("tanlov", choice_command))
+    app.add_handler(CommandHandler("o'chir", delete_command))
+    app.add_handler(CommandHandler("tahrir", edit_command))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
-    app.add_handler(
-        MessageHandler(
-            filters.UpdateType.BUSINESS_MESSAGE & filters.TEXT & ~filters.COMMAND,
-            handle_message,
-        )
-    )
-
+    app.add_handler(MessageHandler(filters.UpdateType.BUSINESS_MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message))
     logger.info("Bratishka bot ishga tushdi...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
 
