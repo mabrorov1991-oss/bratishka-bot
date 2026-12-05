@@ -340,10 +340,10 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/namoz <shahar> — namoz vaqtlari\n/duo — duo\n"
         "/post <mavzu> — post matni\n/rastm <tavsif> — rasm yaratish\n"
         "/video-idea — video syujet\n/caption — rasm izohi\n"
-        "/so'rov — so'rovnoma (poll)\n/tabrik — tabrik yozish\n"
+        "/sorov — so'rovnoma (poll)\n/tabrik — tabrik yozish\n"
         "/eslatma <vaqt> <ish> — eslatma\n/bugun — bugungi reja\n"
         "/hisob — xarajatlar\n/tanlov — maslahat\n"
-        "/o'chir — oxirgi javobni o'chirish\n/tozala — xotirani tozalash\n\n"
+        "/ochir — oxirgi javobni o'chirish\n/tozala — xotirani tozalash\n\n"
         "Pastdagi tugmalar orqali ham foydalanishing mumkin."
     )
     await update.message.reply_text(text, reply_markup=main_menu_keyboard())
@@ -372,7 +372,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     elif action == "help":
         await query.edit_message_text(
             "Buyruqlar: /google /nogoogle /ovoz /til /havo /valyuta /namoz /duo "
-            "/post /rastm /video-idea /caption /so'rov /tabrik /eslatma /bugun /hisob /tanlov /o'chir /tozala"
+            "/post /rastm /video_idea /caption /sorov /tabrik /eslatma /bugun /hisob /tanlov /ochir /tozala"
         )
 
 
@@ -764,16 +764,13 @@ def main() -> None:
     app.add_handler(CommandHandler("post", post_command))
     app.add_handler(CommandHandler("rastm", image_command))
     app.add_handler(CommandHandler("video_idea", video_idea_command))
-    app.add_handler(CommandHandler("video-idea", video_idea_command))
     app.add_handler(CommandHandler("caption", caption_command))
-    app.add_handler(CommandHandler("so'rov", poll_command))
     app.add_handler(CommandHandler("sorov", poll_command))
     app.add_handler(CommandHandler("tabrik", tabrik_command))
     app.add_handler(CommandHandler("eslatma", reminder_command))
     app.add_handler(CommandHandler("bugun", today_command))
     app.add_handler(CommandHandler("hisob", expense_command))
     app.add_handler(CommandHandler("tanlov", choice_command))
-    app.add_handler(CommandHandler("o'chir", delete_command))
     app.add_handler(CommandHandler("ochir", delete_command))
     app.add_handler(CommandHandler("tahrir", edit_command))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
