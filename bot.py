@@ -31,6 +31,11 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY")
 ELEVENLABS_API_KEY = os.getenv("ELEVENLABS_API_KEY")
 ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
 
+# Zaxira AI xizmatlari (Gemini limiti tugasa avtomatik o'tiladi)
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+
 if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
     raise ValueError(
         "XATO: .env faylida TELEGRAM_BOT_TOKEN yoki GEMINI_API_KEY topilmadi!"
@@ -46,6 +51,29 @@ gemini_client = genai.Client(
     http_options={"api_version": "v1beta"},
 )
 MODEL_ID = "gemini-2.5-flash"
+
+# Zaxira AI providerlari (kalit mavjud bo'lsagina ishlaydi).
+# Har biri OpenAI bilan mos /chat/completions API'ga ega.
+FALLBACK_PROVIDERS = [
+    {
+        "name": "Groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "api_key": GROQ_API_KEY,
+        "model": "llama-3.3-70b-versatile",
+    },
+    {
+        "name": "OpenAI",
+        "base_url": "https://api.openai.com/v1",
+        "api_key": OPENAI_API_KEY,
+        "model": "gpt-4o-mini",
+    },
+    {
+        "name": "OpenRouter",
+        "base_url": "https://api.openrouter.ai/api/v1",
+        "api_key": OPENROUTER_API_KEY,
+        "model": "google/gemini-2.0-flash-001",
+    },
+]
 
 # Har bir chat uchun oxirgi 10 ta xabarni saqlaydigan xotira
 chat_histories: dict[int, deque] = defaultdict(lambda: deque(maxlen=10))
@@ -114,6 +142,44 @@ async def nogoogle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     chat_id = update.effective_chat.id
     google_enabled_chats.discard(chat_id)
     await update.message.reply_text("Web qidiruv o'chirildi.")
+
+
+async def call_fallback_ai(chat_id: int) -> str | None:
+    """Gemini ishlamasa, zaxira AI providerlarini ketma-ket sinaydi."""
+    # Gemini xotirasini OpenAI formatiga o'giramiz
+    messages = [{"role": "system", "content": PERSONA}]
+    for item in chat_histories[chat_id]:
+        role = "assistant" if item.role == "model" else "user"
+        text = "".join(part.text or "" for part in (item.parts or []))
+        messages.append({"role": role, "content": text})
+
+    for provider in FALLBACK_PROVIDERS:
+        if not provider["api_key"]:
+            continue
+        url = provider["base_url"].rstrip("/") + "/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {provider['api_key']}",
+            "Content-Type": "application/json",
+        }
+        payload = {"model": provider["model"], "messages": messages}
+        try:
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                resp = await client.post(url, headers=headers, json=payload)
+                if resp.status_code == 200:
+                    data = resp.json()
+                    content = data["choices"][0]["message"]["content"]
+                    if content:
+                        logger.info("Zaxira AI (%s) ishladi", provider["name"])
+                        return content
+                logger.error(
+                    "%s xatosi (%s): %s",
+                    provider["name"],
+                    resp.status_code,
+                    resp.text[:300],
+                )
+        except Exception as e:
+            logger.error("%s ulanish xatosi: %s", provider["name"], e)
+    return None
 
 
 async def text_to_speech(text: str) -> bytes | None:
@@ -228,7 +294,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             contents=list(chat_histories[chat_id]),
             config=types.GenerateContentConfig(**config_kwargs),
         )
-        reply_text = response.text or "Nima deyishni ham bilmay qoldim..."
+        reply_text = response.text
+        if not reply_text:
+            # Gemini limiti/javobi bo'sh bo'lsa — zaxira AI'ga o'tamiz
+            reply_text = await call_fallback_ai(chat_id)
+        if not reply_text:
+            reply_text = "Nima deyishni ham bilmay qoldim..."
         # Bot javobini ham xotiraga saqlaymiz
         chat_histories[chat_id].append(
             types.Content(role="model", parts=[types.Part.from_text(text=reply_text)])
@@ -242,7 +313,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await send_reply(update, context, reply_text, as_voice=wants_voice)
     except Exception as e:
         logger.error("Gemini API xatosi: %s", e)
-        await send_reply(update, context, "hozir charchadim, birozdan keyin yozing")
+        # Gemini butunlay ishlamasa ham zaxira AI'ni sinab ko'ramiz
+        reply_text = await call_fallback_ai(chat_id)
+        if reply_text:
+            chat_histories[chat_id].append(
+                types.Content(role="model", parts=[types.Part.from_text(text=reply_text)])
+            )
+            lower_text = user_text.lower()
+            wants_voice = (
+                chat_id in voice_enabled_chats
+                or "ovoz bilan" in lower_text
+                or "ovozli" in lower_text
+            )
+            await send_reply(update, context, reply_text, as_voice=wants_voice)
+        else:
+            await send_reply(update, context, "hozir charchadim, birozdan keyin yozing")
 
 
 def main() -> None:
