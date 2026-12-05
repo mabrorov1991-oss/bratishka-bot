@@ -56,6 +56,9 @@ user_timestamps: dict[int, deque] = defaultdict(lambda: deque(maxlen=5))
 # Ovozli javob yoqilgan chatlar ro'yxati
 voice_enabled_chats: set[int] = set()
 
+# Google qidiruv (web) yoqilgan chatlar ro'yxati
+google_enabled_chats: set[int] = set()
+
 
 def is_rate_limited(user_id: int) -> bool:
     """Foydalanuvchi 1 daqiqada 5 tadan ko'p xabar yozganini tekshiradi."""
@@ -75,7 +78,9 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     await update.message.reply_text(
         "Salom! Men Bratishkaman — sening AI yordamching. "
         "Savoling bo'lsa yozaver, qo'ldan kelgancha yordam beraman!\n\n"
-        "Suhbat tarixini tozalash uchun /tozala buyrug'ini yubor."
+        "Suhbat tarixini tozalash uchun /tozala buyruqini yubor.\n"
+        "Ovozli javob uchun /ovoz.\n"
+        "Internetdan (Google/YouTube) qidirish uchun /google, o'chirish uchun /nogoogle."
     )
 
 
@@ -95,6 +100,20 @@ async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     else:
         voice_enabled_chats.add(chat_id)
         await update.message.reply_text("Ovozli rejim yoqildi! Endi ovozli xabar bilan javob beraman.")
+
+
+async def google_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/google buyrug'i: web qidiruv (Google Search) rejimini yoqadi."""
+    chat_id = update.effective_chat.id
+    google_enabled_chats.add(chat_id)
+    await update.message.reply_text("Web qidiruv yoqildi! Endi internetdan ham qidirib javob beraman.")
+
+
+async def nogoogle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """/nogoogle buyrug'i: web qidiruv rejimini o'chiradi."""
+    chat_id = update.effective_chat.id
+    google_enabled_chats.discard(chat_id)
+    await update.message.reply_text("Web qidiruv o'chirildi.")
 
 
 async def text_to_speech(text: str) -> bytes | None:
@@ -200,12 +219,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     )
 
     try:
+        config_kwargs = {"system_instruction": PERSONA}
+        if chat_id in google_enabled_chats:
+            config_kwargs["tools"] = [types.Tool(google_search=types.GoogleSearch())]
+
         response = gemini_client.models.generate_content(
             model=MODEL_ID,
             contents=list(chat_histories[chat_id]),
-            config=types.GenerateContentConfig(
-                system_instruction=PERSONA,
-            ),
+            config=types.GenerateContentConfig(**config_kwargs),
         )
         reply_text = response.text or "Nima deyishni ham bilmay qoldim..."
         # Bot javobini ham xotiraga saqlaymiz
@@ -231,6 +252,8 @@ def main() -> None:
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("tozala", clear_command))
     app.add_handler(CommandHandler("ovoz", voice_command))
+    app.add_handler(CommandHandler("google", google_command))
+    app.add_handler(CommandHandler("nogoogle", nogoogle_command))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(
         MessageHandler(
