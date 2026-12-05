@@ -219,10 +219,18 @@ async def get_weather(city: str) -> str | None:
             loc = results[0]
             w = await c.get(
                 "https://api.open-meteo.com/v1/forecast",
-                params={"latitude": loc["latitude"], "longitude": loc["longitude"], "current_weather": True},
+                params={
+                    "latitude": loc["latitude"],
+                    "longitude": loc["longitude"],
+                    "current": "temperature_2m,wind_speed_10m",
+                },
             )
-            cw = w.json().get("current_weather", {})
-            return f"{loc['name']}: {cw.get('temperature')}°C, shamol {cw.get('windspeed')} km/soat"
+            cur = w.json().get("current", {})
+            temp = cur.get("temperature_2m")
+            wind = cur.get("wind_speed_10m")
+            if temp is None:
+                return None
+            return f"{loc['name']}: {temp}°C, shamol {wind} km/soat"
     except Exception as e:
         logger.error("Ob-havo xatosi: %s", e)
         return None
