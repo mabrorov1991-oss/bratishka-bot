@@ -718,8 +718,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
 
 async def post_init(app: Application) -> None:
-    await app.bot.set_my_commands(
-        [
+    try:
+        await app.bot.set_my_commands(
+            [
             BotCommand("start", "Bosh menyu"),
             BotCommand("google", "Web qidiruvni yoqish"),
             BotCommand("nogoogle", "Web qidiruvni o'chirish"),
@@ -733,17 +734,19 @@ async def post_init(app: Application) -> None:
             BotCommand("rastm", "Rasm yaratish"),
             BotCommand("video_idea", "Video syujet"),
             BotCommand("caption", "Rasm izohi"),
-            BotCommand("so'rov", "So'rovnoma"),
+            BotCommand("sorov", "So'rovnoma"),
             BotCommand("tabrik", "Tabrik yozish"),
             BotCommand("eslatma", "Eslatma qo'yish"),
             BotCommand("bugun", "Bugungi reja"),
             BotCommand("hisob", "Xarajatlar"),
             BotCommand("tanlov", "Maslahat"),
-            BotCommand("o'chir", "Oxirgi javobni o'chirish"),
+            BotCommand("ochir", "Oxirgi javobni o'chirish"),
             BotCommand("tozala", "Xotirani tozalash"),
-        ]
-    )
-    await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+            ]
+        )
+        await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+    except Exception as e:
+        logger.error("Menyu sozlash xatosi: %s", e)
 
 
 def main() -> None:
@@ -764,12 +767,14 @@ def main() -> None:
     app.add_handler(CommandHandler("video-idea", video_idea_command))
     app.add_handler(CommandHandler("caption", caption_command))
     app.add_handler(CommandHandler("so'rov", poll_command))
+    app.add_handler(CommandHandler("sorov", poll_command))
     app.add_handler(CommandHandler("tabrik", tabrik_command))
     app.add_handler(CommandHandler("eslatma", reminder_command))
     app.add_handler(CommandHandler("bugun", today_command))
     app.add_handler(CommandHandler("hisob", expense_command))
     app.add_handler(CommandHandler("tanlov", choice_command))
     app.add_handler(CommandHandler("o'chir", delete_command))
+    app.add_handler(CommandHandler("ochir", delete_command))
     app.add_handler(CommandHandler("tahrir", edit_command))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
