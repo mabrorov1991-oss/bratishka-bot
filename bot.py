@@ -261,13 +261,22 @@ async def get_currency() -> str:
 async def get_prayer_times(city: str) -> str | None:
     try:
         async with httpx.AsyncClient(timeout=20.0) as c:
+            g = await c.get(
+                "https://geocoding-api.open-meteo.com/v1/search",
+                params={"name": city, "count": 1, "language": "en", "format": "json"},
+            )
+            results = g.json().get("results")
+            if not results:
+                return None
+            loc = results[0]
+            date_str = datetime.now().strftime("%d-%m-%Y")
             r = await c.get(
-                "https://api.aladhan.com/v1/timingsByCity",
-                params={"city": city, "country": "Uzbekistan", "method": 3},
+                f"https://api.aladhan.com/v1/timings/{date_str}",
+                params={"latitude": loc["latitude"], "longitude": loc["longitude"], "method": 3},
             )
             t = r.json()["data"]["timings"]
             return (
-                f"{city} namoz vaqtlari:\n"
+                f"{loc['name']} namoz vaqtlari:\n"
                 f"Bomdod {t['Fajr']}\nQuyosh {t['Sunrise']}\nPeshin {t['Dhuhr']}\n"
                 f"Asr {t['Asr']}\nMagrib {t['Maghrib']}\nIshoning {t['Isha']}"
             )
@@ -309,6 +318,14 @@ async def send_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, text: s
         return await context.bot.send_message(chat_id=update.effective_chat.id, text=text, business_connection_id=message.business_connection_id)
     else:
         return await message.reply_text(text)
+
+
+async def respond(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, **kwargs):
+    """Javob yuboradi va oxirgi bot xabarini eslab qoladi (/ochir, /tahrir uchun)."""
+    msg = await update.message.reply_text(text, **kwargs)
+    if update.effective_chat:
+        last_bot_message[update.effective_chat.id] = msg.message_id
+    return msg
 
 
 async def text_to_speech(text: str) -> bytes | None:
@@ -354,7 +371,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/ochir — oxirgi javobni o'chirish\n/tozala — xotirani tozalash\n\n"
         "Pastdagi tugmalar orqali ham foydalanishing mumkin."
     )
-    await update.message.reply_text(text, reply_markup=main_menu_keyboard())
+    await respond(update, context, text, reply_markup=main_menu_keyboard())
 
 
 async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -390,62 +407,62 @@ async def clear_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
     with db_lock:
         conn.execute("DELETE FROM history WHERE chat_id=?", (chat_id,))
         conn.commit()
-    await update.message.reply_text("Bo'ldi, bu chatdagi eski gaplarni unutdim!")
+    await respond(update, context, "Bo'ldi, bu chatdagi eski gaplarni unutdim!")
 
 
 async def voice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     if chat_id in voice_enabled_chats:
         voice_enabled_chats.remove(chat_id)
-        await update.message.reply_text("Ovozli rejim o'chirildi.")
+        await respond(update, context, "Ovozli rejim o'chirildi.")
     else:
         voice_enabled_chats.add(chat_id)
-        await update.message.reply_text("Ovozli rejim yoqildi!")
+        await respond(update, context, "Ovozli rejim yoqildi!")
 
 
 async def google_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     google_enabled_chats.add(update.effective_chat.id)
-    await update.message.reply_text("Web qidiruv yoqildi!")
+    await respond(update, context, "Web qidiruv yoqildi!")
 
 
 async def nogoogle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     google_enabled_chats.discard(update.effective_chat.id)
-    await update.message.reply_text("Web qidiruv o'chirildi.")
+    await respond(update, context, "Web qidiruv o'chirildi.")
 
 
 async def lang_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     if not context.args:
-        await update.message.reply_text(f"Hozirgi til: {LANG_NAME[get_lang(chat_id)]}\n/til uz yoki /til ru yoki /til en")
+        await respond(update, context, f"Hozirgi til: {LANG_NAME[get_lang(chat_id)]}\n/til uz yoki /til ru yoki /til en")
         return
     lang = context.args[0].lower()
     if lang not in LANG_DIRECTIVE:
-        await update.message.reply_text("Mavjud tillar: uz, ru, en")
+        await respond(update, context, "Mavjud tillar: uz, ru, en")
         return
     set_lang(chat_id, lang)
-    await update.message.reply_text(f"Til o'zgartirildi: {LANG_NAME[lang]}")
+    await respond(update, context, f"Til o'zgartirildi: {LANG_NAME[lang]}")
 
 
 async def weather_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
-        await update.message.reply_text("/havo Toshkent")
+        await respond(update, context, "/havo Toshkent")
         return
     city = " ".join(context.args)
     info = await get_weather(city)
-    await update.message.reply_text(info or "shahar topilmadi")
+    await respond(update, context, info or "shahar topilmadi")
 
 
 async def currency_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.message.reply_text(await get_currency())
+    await respond(update, context, await get_currency())
 
 
 async def prayer_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
-        await update.message.reply_text("/namoz Toshkent")
+        await respond(update, context, "/namoz Toshkent")
         return
     city = " ".join(context.args)
     info = await get_prayer_times(city)
-    await update.message.reply_text(info or "ma'lumot topilmadi")
+    await respond(update, context, info or "ma'lumot topilmadi")
 
 
 DUOS = [
@@ -458,31 +475,31 @@ DUOS = [
 
 async def duo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     import random
-    await update.message.reply_text(random.choice(DUOS))
+    await respond(update, context, random.choice(DUOS))
 
 
 async def post_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     topic = " ".join(context.args) or "umumiy mavzu"
     text = await ask_ai(update.effective_chat.id, f"{topic} haqida Instagram/Telegram uchun qisqa, jozibali post yoz, oxirida 5 ta mos hashtag qo'sh.")
-    await update.message.reply_text(text)
+    await respond(update, context, text)
 
 
 async def image_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     prompt = " ".join(context.args)
     if not prompt:
-        await update.message.reply_text("/rastm quyosh botgan tog' manzarasi")
+        await respond(update, context, "/rastm quyosh botgan tog' manzarasi")
         return
-    await update.message.reply_text("rasm chizilyapti, biroz kuting...")
+    await respond(update, context, "rasm chizilyapti, biroz kuting...")
     img = await generate_image(prompt)
     if img:
         await update.message.reply_photo(BytesIO(img))
     else:
-        await update.message.reply_text("rasm yaratib bo'lmadi")
+        await respond(update, context, "rasm yaratib bo'lmadi")
 
 
 async def video_idea_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     text = await ask_ai(update.effective_chat.id, "YouTube/TikTok uchun qiziqarli video syujet (g'oya, syujet, 3 ta bosqich) yoz.")
-    await update.message.reply_text(text)
+    await respond(update, context, text)
 
 
 async def caption_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -510,14 +527,14 @@ async def caption_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 
 async def poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not context.args:
-        await update.message.reply_text("/so'rov Savol?; Variant1; Variant2; Variant3")
+        await respond(update, context, "/sorov Savol?; Variant1; Variant2; Variant3")
         return
     raw = " ".join(context.args)
     parts = [p.strip() for p in raw.split(";") if p.strip()]
     question = parts[0]
     options = parts[1:]
     if len(options) < 2:
-        await update.message.reply_text("kamida 2 ta variant kerak: /so'rov Savol?; Ha; Yo'q")
+        await respond(update, context, "kamida 2 ta variant kerak: /so'rov Savol?; Ha; Yo'q")
         return
     await context.bot.send_poll(chat_id=update.effective_chat.id, question=question, options=options, is_anonymous=False)
 
@@ -525,7 +542,7 @@ async def poll_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
 async def tabrik_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     name = " ".join(context.args) or "do'stingiz"
     text = await ask_ai(update.effective_chat.id, f"{name} uchun iliq, samimiy tug'ilgan kun tabrigi yoz (o'zbekcha).")
-    await update.message.reply_text(text)
+    await respond(update, context, text)
 
 
 def parse_due(token: str) -> float | None:
@@ -561,23 +578,52 @@ async def reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def reminder_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if len(context.args) < 2:
-        await update.message.reply_text("/eslatma 30m suv ichish  yoki  /eslatma 10:30 uchrashuv")
+    chat_id = update.effective_chat.id
+    args = context.args
+    # Har kuni takrorlanuvchi: /eslatma har kuni 19:45 dars
+    if len(args) >= 3 and args[0].lower() == "har" and args[1].lower() == "kuni":
+        token = args[2]
+        text = " ".join(args[3:]) or "eslatma"
+        if ":" not in token:
+            await respond(update, context, "vaqt tushunilmadi. Misol: har kuni 19:45 dars")
+            return
+        try:
+            hh, mm = map(int, token.split(":"))
+            now = datetime.now()
+            t = now.replace(hour=hh, minute=mm, second=0, microsecond=0)
+            if t <= now:
+                t += timedelta(days=1)
+        except Exception:
+            await respond(update, context, "vaqt tushunilmadi. Misol: har kuni 19:45 dars")
+            return
+        with db_lock:
+            conn.execute("INSERT INTO reminders(chat_id, text, due) VALUES(?,?,?)", (chat_id, text, t.timestamp()))
+            conn.commit()
+        context.job_queue.run_daily(
+            reminder_job,
+            time=t.time(),
+            data={"chat_id": chat_id, "text": text},
+            name=f"remd_{chat_id}_{token}",
+        )
+        await respond(update, context, f"Har kuni {token} eslatma qo'yildi: {text}")
         return
-    token = context.args[0]
-    text = " ".join(context.args[1:])
+
+    if len(args) < 2:
+        await respond(update, context, "/eslatma 30m suv ichish  yoki  /eslatma 10:30 uchrashuv  yoki  /eslatma har kuni 19:45 dars")
+        return
+    token = args[0]
+    text = " ".join(args[1:])
     due = parse_due(token)
     if not due:
-        await update.message.reply_text("vaqt tushunilmadi. Misol: 30m, 2h, 10:30")
+        await respond(update, context, "vaqt tushunilmadi. Misol: 30m, 2h, 10:30, yoki: har kuni 19:45")
         return
-    chat_id = update.effective_chat.id
     with db_lock:
         conn.execute("INSERT INTO reminders(chat_id, text, due) VALUES(?,?,?)", (chat_id, text, due))
         conn.commit()
     delay = max(1.0, due - time.time())
     context.job_queue.run_once(reminder_job, delay, data={"chat_id": chat_id, "text": text}, name=f"rem_{chat_id}_{due}")
     when = datetime.fromtimestamp(due).strftime("%H:%M")
-    await update.message.reply_text(f"Eslatma qo'yildi: {when} — {text}")
+    await respond(update, context, f"Eslatma qo'yildi: {when} — {text}")
 
 
 async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -598,7 +644,7 @@ async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         lines.append(f"Xarajat: {total:.2f} so'm ({len(exp)} ta)")
     if len(lines) == 1:
         lines.append("Bugun reja bo'sh.")
-    await update.message.reply_text("\n".join(lines))
+    await respond(update, context, "\n".join(lines))
 
 
 async def expense_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -609,58 +655,58 @@ async def expense_command(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         with db_lock:
             rows = conn.execute("SELECT amount, category FROM expenses WHERE chat_id=? AND ts>=? ORDER BY ts DESC", (chat_id, start)).fetchall()
         if not rows:
-            await update.message.reply_text("Bugun xarajat yo'q. /hisob 15000 ovqat")
+            await respond(update, context, "Bugun xarajat yo'q. /hisob 15000 ovqat")
             return
         total = sum(r["amount"] for r in rows)
         lines = [f"Bugungi xarajatlar ({len(rows)} ta):"]
         for r in rows[:10]:
             lines.append(f"  {r['amount']:.0f} — {r['category']}")
         lines.append(f"Jami: {total:.0f} so'm")
-        await update.message.reply_text("\n".join(lines))
+        await respond(update, context, "\n".join(lines))
         return
     try:
         amount = float(context.args[0])
     except ValueError:
-        await update.message.reply_text(" /hisob 15000 ovqat")
+        await respond(update, context, " /hisob 15000 ovqat")
         return
     category = " ".join(context.args[1:]) or "umumiy"
     with db_lock:
         conn.execute("INSERT INTO expenses(chat_id, amount, category, ts) VALUES(?,?,?,?)", (chat_id, amount, category, time.time()))
         conn.commit()
-    await update.message.reply_text(f"Yozildi: {amount:.0f} so'm — {category}")
+    await respond(update, context, f"Yozildi: {amount:.0f} so'm — {category}")
 
 
 async def choice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = " ".join(context.args) or "qaysi birini tanlash kerak"
     text = await ask_ai(update.effective_chat.id, f"Foydalanuvchi tanlay olmayapti: {q}. Qisqa, amaliy maslahat ber.")
-    await update.message.reply_text(text)
+    await respond(update, context, text)
 
 
 async def delete_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     msg_id = last_bot_message.get(chat_id)
     if not msg_id:
-        await update.message.reply_text("o'chiradigan javob topilmadi")
+        await respond(update, context, "o'chiradigan javob topilmadi")
         return
     try:
         await context.bot.delete_message(chat_id=chat_id, message_id=msg_id)
         last_bot_message.pop(chat_id, None)
     except Exception as e:
         logger.error("O'chirish xatosi: %s", e)
-        await update.message.reply_text("o'chirib bo'lmadi")
+        await respond(update, context, "o'chirib bo'lmadi")
 
 
 async def edit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id = update.effective_chat.id
     msg_id = last_bot_message.get(chat_id)
     if not msg_id or not context.args:
-        await update.message.reply_text("/tahrir yangi matn")
+        await respond(update, context, "/tahrir yangi matn")
         return
     try:
         await context.bot.edit_message_text(chat_id=chat_id, message_id=msg_id, text=" ".join(context.args))
     except Exception as e:
         logger.error("Tahrirlash xatosi: %s", e)
-        await update.message.reply_text("tahrirlab bo'lmadi")
+        await respond(update, context, "tahrirlab bo'lmadi")
 
 
 # ---- Asosiy xabar ----
