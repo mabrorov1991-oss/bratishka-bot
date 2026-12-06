@@ -25,6 +25,8 @@ from telegram import (
     Update,
     BotCommand,
     MenuButtonCommands,
+    MenuButtonWebApp,
+    WebAppInfo,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
 )
@@ -55,6 +57,7 @@ GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+WEBAPP_URL = os.getenv("WEBAPP_URL", "")
 
 if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
     raise ValueError("XATO: .env faylida TELEGRAM_BOT_TOKEN yoki GEMINI_API_KEY topilmadi!")
@@ -1472,6 +1475,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             await send_reply(update, context, "hozir charchadim, birozdan keyin yozing")
 
 
+async def game_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if WEBAPP_URL:
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("O'yinlar Dunyosi", web_app=WebAppInfo(url=WEBAPP_URL))]])
+        await update.message.reply_text("O'yinlar Dunyosi! Tannab o'ynang:", reply_markup=kb)
+    else:
+        await games.game_menu(update, context)
+
+
 async def post_init(app: Application) -> None:
     try:
         await app.bot.set_my_commands(
@@ -1547,6 +1558,11 @@ async def post_init(app: Application) -> None:
             ]
         )
         await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
+        if WEBAPP_URL:
+            try:
+                await app.bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="O'yinlar", web_app=WebAppInfo(url=WEBAPP_URL)))
+            except Exception as e:
+                logger.error("Menyu tugmasi xatosi: %s", e)
     except Exception as e:
         logger.error("Menyu sozlash xatosi: %s", e)
 
@@ -1623,8 +1639,8 @@ def main() -> None:
     app.add_handler(CommandHandler("notes", note_command))
     app.add_handler(CommandHandler("poem", poem_command))
     app.add_handler(CommandHandler("summary", summary_command))
-    app.add_handler(CommandHandler("game", games.game_menu))
-    app.add_handler(CommandHandler("games", games.game_menu))
+    app.add_handler(CommandHandler("game", game_command))
+    app.add_handler(CommandHandler("games", game_command))
     app.add_handler(CallbackQueryHandler(games.handle_callback, pattern=r"^g:"))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^(menu:|del)"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
