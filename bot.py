@@ -3,6 +3,7 @@ import time
 import logging
 import sqlite3
 import threading
+import xml.etree.ElementTree as ET
 from io import BytesIO
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
@@ -851,29 +852,32 @@ async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def football_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     q = " ".join(context.args)
     if not q:
-        await respond(update, context, "/futbol Manchester United  yoki  /futbol Premier League")
+        await respond(update, context, "/futbol Barcelona  yoki  /futbol Premier League")
         return
-    chat_id = update.effective_chat.id
-    prompt = (
-        f"Futbol bo'yicha so'rov: {q}. "
-        "Eng so'nggi o'yin natijalari, turnir jadvali yoki yangliklarni qisqa va aniq yoz (o'zbekcha)."
-    )
-    text = None
-    try:
-        resp = gemini_client.models.generate_content(
-            model=MODEL_ID,
-            contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
-            config=types.GenerateContentConfig(
-                system_instruction=build_system_instruction(chat_id),
-                tools=[types.Tool(google_search=types.GoogleSearch())],
-            ),
-        )
-        text = resp.text
-    except Exception as e:
-        logger.error("Futbol (Google) xatosi: %s", e)
-    if not text:
-        text = await ask_ai(chat_id, prompt)
-    await respond(update, context, text or "ma'lumot topilmadi")
+    query = f"{q} futbol natija yanglik"
+    items = []
+    for hl, gl, ceid in (("uz", "UZ", "UZ:uz"), ("en", "US", "US:en"), ("ru", "RU", "RU:ru")):
+        try:
+            async with httpx.AsyncClient(timeout=20.0) as c:
+                r = await c.get(
+                    "https://news.google.com/rss/search",
+                    params={"q": query, "hl": hl, "gl": gl, "ceid": ceid},
+                )
+                root = ET.fromstring(r.content)
+                items = root.findall(".//item")[:6]
+            if items:
+                break
+        except Exception as e:
+            logger.error("Futbol yanglik xatosi (%s): %s", hl, e)
+    if not items:
+        await respond(update, context, "yanglik topilmadi. Boshqa nom bilan urinib ko'r.")
+        return
+    lines = [f"{q} — so'nggi yangliklar:"]
+    for it in items:
+        title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip()
+        lines.append(f"• {title}\n  {link}")
+    await respond(update, context, "\n\n".join(lines))
 
 
 async def plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
