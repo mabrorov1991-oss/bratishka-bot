@@ -37,6 +37,7 @@ from telegram.ext import (
     CallbackQueryHandler,
     filters,
 )
+import games
 
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
@@ -410,7 +411,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/translate /wiki /define /quran /hijri /crypto /convert\n"
         "/quote /fact /joke /advice /trivia /qr /time /sun\n"
         "/password /hash /base64 /calc /dice /coin /eightball /choose\n"
-        "/age /countdown /todo /note /poem /summary\n\n"
+        "/age /countdown /todo /note /poem /summary\n"
+        "/game — 22 ta o'yin (retro, simulyator, sport, puzzle, quiz, cards)\n\n"
         "Rasm yuborsang — tahlil qilaman. Pastdagi tugmalar orqali ham foydalanish mumkin."
     )
     await respond(update, context, text, reply_markup=main_menu_keyboard())
@@ -1541,6 +1543,7 @@ async def post_init(app: Application) -> None:
             BotCommand("note", "Eslatma"),
             BotCommand("poem", "She'r"),
             BotCommand("summary", "Xulosa"),
+            BotCommand("game", "O'yinlar (22 ta)"),
             ]
         )
         await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
@@ -1620,6 +1623,9 @@ def main() -> None:
     app.add_handler(CommandHandler("notes", note_command))
     app.add_handler(CommandHandler("poem", poem_command))
     app.add_handler(CommandHandler("summary", summary_command))
+    app.add_handler(CommandHandler("game", games.game_menu))
+    app.add_handler(CommandHandler("games", games.game_menu))
+    app.add_handler(CallbackQueryHandler(games.handle_callback, pattern=r"^g:"))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^(menu:|del)"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
