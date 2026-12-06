@@ -858,10 +858,11 @@ async def football_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     items = []
     for hl, gl, ceid in (("uz", "UZ", "UZ:uz"), ("en", "US", "US:en"), ("ru", "RU", "RU:ru")):
         try:
-            async with httpx.AsyncClient(timeout=20.0) as c:
+            async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as c:
                 r = await c.get(
                     "https://news.google.com/rss/search",
                     params={"q": query, "hl": hl, "gl": gl, "ceid": ceid},
+                    headers={"User-Agent": "Mozilla/5.0"},
                 )
                 root = ET.fromstring(r.content)
                 items = root.findall(".//item")[:6]
