@@ -4,6 +4,15 @@ import logging
 import sqlite3
 import threading
 import xml.etree.ElementTree as ET
+import base64
+import hashlib
+import secrets
+import ast
+import math
+import re
+import random
+import html
+import string
 from io import BytesIO
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
@@ -87,6 +96,14 @@ with db_lock:
         CREATE TABLE IF NOT EXISTS clients (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             chat_id INTEGER, name TEXT, info TEXT, ts REAL
+        );
+        CREATE TABLE IF NOT EXISTS todos (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER, task TEXT, done INTEGER DEFAULT 0, ts REAL
+        );
+        CREATE TABLE IF NOT EXISTS notes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER, text TEXT, ts REAL
         );
         """
     )
@@ -389,6 +406,11 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/mijoz <ism> <izoh> — mijoz qo'shish\n/mijozlar — mijozlar ro'yxati\n"
         "/hikoya — hikoya\n/topishmoq — topishmoq\n/kinopoisk — film tavsiyasi\n"
         "/podkast <mavzu> — podkast\n/stat — statistika\n\n"
+        "O'lamshumul funksiyalar:\n"
+        "/translate /wiki /define /quran /hijri /crypto /convert\n"
+        "/quote /fact /joke /advice /trivia /qr /time /sun\n"
+        "/password /hash /base64 /calc /dice /coin /eightball /choose\n"
+        "/age /countdown /todo /note /poem /summary\n\n"
         "Rasm yuborsang — tahlil qilaman. Pastdagi tugmalar orqali ham foydalanish mumkin."
     )
     await respond(update, context, text, reply_markup=main_menu_keyboard())
@@ -1014,6 +1036,378 @@ async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     last_bot_message[chat_id] = sent.message_id
 
 
+# ---- O'lamshumul funksiyalar (20+) ----
+async def http_json(url: str, params=None, headers=None, timeout: float = 20.0):
+    async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
+        r = await c.get(url, params=params, headers=headers or {"User-Agent": "Mozilla/5.0"})
+        r.raise_for_status()
+        return r.json()
+
+
+async def translate_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if len(context.args) < 2:
+        await respond(update, context, "/translate en salom  (tillar: en ru uz de fr es tr ar)")
+        return
+    lang = context.args[0].lower()
+    text = " ".join(context.args[1:])
+    if lang not in ("en", "ru", "uz", "de", "fr", "es", "tr", "ar"):
+        await respond(update, context, "tillar: en ru uz de fr es tr ar")
+        return
+    try:
+        data = await http_json("https://api.mymemory.translated.net/get", params={"q": text, "langpair": f"uz|{lang}"})
+        await respond(update, context, data["responseData"]["translatedText"])
+    except Exception as e:
+        logger.error("Tarjima xatosi: %s", e)
+        await respond(update, context, "tarjima qilib bo'lmadi")
+
+
+async def wiki_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = " ".join(context.args)
+    if not q:
+        await respond(update, context, "/wiki O'zbekiston")
+        return
+    for base in ("https://uz.wikipedia.org", "https://en.wikipedia.org"):
+        try:
+            data = await http_json(f"{base}/api/rest_v1/page/summary/{quote(q)}")
+            await respond(update, context, f"{data['title']}\n\n{data['extract']}")
+            return
+        except Exception:
+            continue
+    await respond(update, context, "topilmadi")
+
+
+async def define_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    w = " ".join(context.args)
+    if not w:
+        await respond(update, context, "/define love")
+        return
+    try:
+        data = await http_json(f"https://api.dictionaryapi.dev/api/v2/entries/en/{quote(w)}")
+        meaning = data[0]["meanings"][0]["definitions"][0]["definition"]
+        await respond(update, context, f"{w}: {meaning}")
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def quran_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    ref = " ".join(context.args)
+    if not ref:
+        await respond(update, context, "/quran 1:1")
+        return
+    for edition in ("uzlatin", "en.sahih"):
+        try:
+            data = await http_json(f"https://api.alquran.cloud/v1/ayah/{ref}/{edition}")
+            a = data["data"]
+            await respond(update, context, f"{a['surah']['name']} ({ref})\n{a['text']}")
+            return
+        except Exception:
+            continue
+    await respond(update, context, "topilmadi")
+
+
+async def hijri_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        data = await http_json("https://api.aladhan.com/v1/gToH", params={"date": datetime.now().strftime("%d-%m-%Y")})
+        h = data["data"]["hijri"]
+        await respond(update, context, f"Hijriy sana: {h['day']} {h['month']['en']} {h['year']}")
+    except Exception as e:
+        logger.error("Hijri xatosi: %s", e)
+        await respond(update, context, "topilmadi")
+
+
+async def crypto_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    coin = " ".join(context.args).lower()
+    mapping = {"btc": "bitcoin", "eth": "ethereum", "doge": "dogecoin", "sol": "solana", "usdt": "tether", "bnb": "binancecoin", "ton": "the-open-network"}
+    cid = mapping.get(coin, coin)
+    if not cid:
+        await respond(update, context, "/crypto bitcoin")
+        return
+    try:
+        data = await http_json("https://api.coingecko.com/api/v3/simple/price", params={"ids": cid, "vs_currencies": "usd,uzs"})
+        d = data[cid]
+        txt = f"{cid}: ${d['usd']:,.2f}"
+        if "uzs" in d:
+            txt += f" ({d['uzs']:,.0f} UZS)"
+        await respond(update, context, txt)
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def convert_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if len(context.args) < 3:
+        await respond(update, context, "/convert 100 USD UZS")
+        return
+    try:
+        amount = float(context.args[0])
+    except ValueError:
+        await respond(update, context, "/convert 100 USD UZS")
+        return
+    frm = context.args[1].upper()
+    to = context.args[2].upper()
+    try:
+        data = await http_json(f"https://open.er-api.com/v6/latest/{frm}")
+        rates = data["rates"]
+        if to not in rates:
+            await respond(update, context, "valyuta topilmadi")
+            return
+        await respond(update, context, f"{amount} {frm} = {amount * rates[to]:,.2f} {to}")
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def quote_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        data = await http_json("https://zenquotes.io/api/random")
+        await respond(update, context, f'"{data[0]["q"]}"\n— {data[0]["a"]}')
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def fact_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        data = await http_json("https://uselessfacts.jsph.pl/api/v2/facts/random?language=en")
+        await respond(update, context, data["text"])
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def joke_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as c:
+            r = await c.get("https://icanhazdadjoke.com/", headers={"Accept": "text/plain", "User-Agent": "Mozilla/5.0"})
+            await respond(update, context, r.text)
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def advice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        data = await http_json("https://api.adviceslip.com/advice")
+        await respond(update, context, data["slip"]["advice"])
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def trivia_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        data = await http_json("https://opentdb.com/api.php", params={"amount": 1})
+        q = data["results"][0]
+        question = html.unescape(q["question"])
+        answer = html.unescape(q["correct_answer"])
+        await respond(update, context, f"{question}\n\nJavob: {answer}")
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def qr_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = " ".join(context.args)
+    if not text:
+        await respond(update, context, "/qr https://example.com")
+        return
+    url = "https://api.qrserver.com/v1/create-qr-code/?size=300x300&data=" + quote(text)
+    try:
+        async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as c:
+            r = await c.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            await update.message.reply_photo(BytesIO(r.content))
+    except Exception:
+        await respond(update, context, "QR yaratib bo'lmadi")
+
+
+async def world_time_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    tz = " ".join(context.args) or "Asia/Tashkent"
+    try:
+        data = await http_json("https://timeapi.io/api/Time/current/zone", params={"timeZone": tz})
+        await respond(update, context, f"{tz}: {data['dateTime']}")
+    except Exception:
+        await respond(update, context, "topilmadi (IANA mintaqa yozing: Asia/Tashkent)")
+
+
+async def sun_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    city = " ".join(context.args)
+    if not city:
+        await respond(update, context, "/sun Toshkent")
+        return
+    try:
+        g = await http_json("https://geocoding-api.open-meteo.com/v1/search", params={"name": city, "count": 1, "format": "json"})
+        loc = g["results"][0]
+        data = await http_json("https://api.sunrise-sunset.org/json", params={"lat": loc["latitude"], "lng": loc["longitude"], "formatted": 0})
+        res = data["results"]
+        sr = datetime.fromtimestamp(res["sunrise"]).strftime("%H:%M")
+        ss = datetime.fromtimestamp(res["sunset"]).strftime("%H:%M")
+        await respond(update, context, f"{loc['name']}: quyosh chiqishi {sr}, botishi {ss}")
+    except Exception:
+        await respond(update, context, "topilmadi")
+
+
+async def password_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    n = 16
+    if context.args and context.args[0].isdigit():
+        n = max(6, min(64, int(context.args[0])))
+    chars = string.ascii_letters + string.digits + "!@#$%^&*"
+    pwd = "".join(secrets.choice(chars) for _ in range(n))
+    await respond(update, context, f"Parol: {pwd}")
+
+
+async def hash_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = " ".join(context.args)
+    if not text:
+        await respond(update, context, "/hash salom")
+        return
+    sha = hashlib.sha256(text.encode()).hexdigest()
+    md5 = hashlib.md5(text.encode()).hexdigest()
+    await respond(update, context, f"SHA256: {sha}\nMD5: {md5}")
+
+
+async def base64_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = " ".join(context.args)
+    if not text:
+        await respond(update, context, "/base64 salom")
+        return
+    await respond(update, context, base64.b64encode(text.encode()).decode())
+
+
+def safe_eval(expr: str):
+    node = ast.parse(expr, mode="eval")
+    allowed = (ast.Expression, ast.BinOp, ast.UnaryOp, ast.Constant, ast.Add, ast.Sub, ast.Mult, ast.Div, ast.Mod, ast.Pow, ast.FloorDiv, ast.USub, ast.UAdd)
+    for n in ast.walk(node):
+        if not isinstance(n, allowed):
+            raise ValueError("ruxsat yo'q")
+    return eval(compile(node, "<calc>", "eval"), {"__builtins__": {}}, {})
+
+
+async def calc_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    expr = " ".join(context.args)
+    if not expr:
+        await respond(update, context, "/calc 2+2*10")
+        return
+    try:
+        await respond(update, context, f"{expr} = {safe_eval(expr)}")
+    except Exception:
+        await respond(update, context, "xato ifoda")
+
+
+async def dice_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await respond(update, context, f"Zar: {random.randint(1, 6)}")
+
+
+async def coin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    await respond(update, context, random.choice(["Tanga", "Gerb"]))
+
+
+async def eightball_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    answers = ["Ha, albatta", "Yo'q", "Ehtimol", "Juda ehtimol bor", "Shubhasiz", "Buni bilish qiyin", "Hozir emas", "Kutish kerak"]
+    await respond(update, context, random.choice(answers))
+
+
+async def choose_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    raw = " ".join(context.args)
+    options = [o.strip() for o in raw.split("|") if o.strip()]
+    if len(options) < 2:
+        await respond(update, context, "/choose choy|qahva|sut")
+        return
+    await respond(update, context, f"Tanlov: {random.choice(options)}")
+
+
+async def age_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await respond(update, context, "/age 2000-01-01")
+        return
+    try:
+        birth = datetime.strptime(context.args[0], "%Y-%m-%d")
+        now = datetime.now()
+        years = now.year - birth.year - ((now.month, now.day) < (birth.month, birth.day))
+        days = (now - birth).days
+        await respond(update, context, f"Yoshingiz: {years} yosh ({days} kun)")
+    except Exception:
+        await respond(update, context, "sana formati: YYYY-MM-DD")
+
+
+async def countdown_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not context.args:
+        await respond(update, context, "/countdown 2027-01-01")
+        return
+    try:
+        target = datetime.strptime(context.args[0], "%Y-%m-%d")
+        days = (target - datetime.now()).days
+        await respond(update, context, f"{context.args[0]} gacha: {days} kun")
+    except Exception:
+        await respond(update, context, "sana formati: YYYY-MM-DD")
+
+
+async def todo_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    if not context.args:
+        with db_lock:
+            rows = conn.execute("SELECT id, task, done FROM todos WHERE chat_id=? ORDER BY id DESC LIMIT 20", (chat_id,)).fetchall()
+        if not rows:
+            await respond(update, context, "vazifalar yo'q. /todo vazifa yozing")
+            return
+        lines = ["Vazifalar:"]
+        for r in rows:
+            mark = "v" if r["done"] else " "
+            lines.append(f"{r['id']}. [{mark}] {r['task']}")
+        await respond(update, context, "\n".join(lines))
+        return
+    if context.args[0] == "done" and len(context.args) >= 2:
+        try:
+            tid = int(context.args[1])
+        except ValueError:
+            await respond(update, context, "/todo done 1")
+            return
+        with db_lock:
+            conn.execute("UPDATE todos SET done=1 WHERE id=? AND chat_id=?", (tid, chat_id))
+            conn.commit()
+        await respond(update, context, f"{tid} bajarildi deb belgilandi")
+        return
+    task = " ".join(context.args)
+    with db_lock:
+        conn.execute("INSERT INTO todos(chat_id, task, done, ts) VALUES(?,?,0,?)", (chat_id, task, time.time()))
+        conn.commit()
+    await respond(update, context, f"Qo'shildi: {task}")
+
+
+async def note_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    if not context.args:
+        with db_lock:
+            rows = conn.execute("SELECT id, text FROM notes WHERE chat_id=? ORDER BY id DESC LIMIT 20", (chat_id,)).fetchall()
+        if not rows:
+            await respond(update, context, "eslatmalar yo'q. /note matn")
+            return
+        lines = ["Eslatmalar:"]
+        for r in rows:
+            lines.append(f"{r['id']}. {r['text']}")
+        await respond(update, context, "\n".join(lines))
+        return
+    text = " ".join(context.args)
+    with db_lock:
+        conn.execute("INSERT INTO notes(chat_id, text, ts) VALUES(?,?,?)", (chat_id, text, time.time()))
+        conn.commit()
+    await respond(update, context, "Eslatma saqlandi")
+
+
+async def poem_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    topic = " ".join(context.args) or "hayot"
+    text = await ask_ai(update.effective_chat.id, f"{topic} haqida qisqa she'r yoz (o'zbekcha, 4-8 qator).")
+    await respond(update, context, text)
+
+
+async def summary_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    url = context.args[0] if context.args else ""
+    if not url:
+        await respond(update, context, "/summary https://example.com")
+        return
+    try:
+        async with httpx.AsyncClient(timeout=25.0, follow_redirects=True) as c:
+            r = await c.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            text = re.sub(r"<[^>]+>", " ", r.text)
+            text = re.sub(r"\s+", " ", text)[:4000]
+        summary = await ask_ai(update.effective_chat.id, f"Quyidagi matnni qisqacha xulosa qil (o'zbekcha):\n{text}")
+        await respond(update, context, summary)
+    except Exception:
+        await respond(update, context, "havolani o'qib bo'lmadi")
+
+
 # ---- Asosiy xabar ----
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     message = update.effective_message
@@ -1118,6 +1512,35 @@ async def post_init(app: Application) -> None:
             BotCommand("podkast", "Podkast ovozlashtirish"),
             BotCommand("stat", "Statistika"),
             BotCommand("admin", "Admin panel"),
+            BotCommand("translate", "Tarjima"),
+            BotCommand("wiki", "Vikipediya"),
+            BotCommand("define", "So'z ma'nosi"),
+            BotCommand("quran", "Quran oyati"),
+            BotCommand("hijri", "Hijriy sana"),
+            BotCommand("crypto", "Kripto kurs"),
+            BotCommand("convert", "Valyuta aylantirish"),
+            BotCommand("quote", "Iqtibos"),
+            BotCommand("fact", "Qiziqarli fakt"),
+            BotCommand("joke", "Hazil"),
+            BotCommand("advice", "Maslahat"),
+            BotCommand("trivia", "Viktorina"),
+            BotCommand("qr", "QR kod"),
+            BotCommand("time", "Jahon vaqti"),
+            BotCommand("sun", "Quyosh chiqishi"),
+            BotCommand("password", "Parol yaratish"),
+            BotCommand("hash", "Hash"),
+            BotCommand("base64", "Base64"),
+            BotCommand("calc", "Kalkulyator"),
+            BotCommand("dice", "Zar"),
+            BotCommand("coin", "Tanga"),
+            BotCommand("eightball", "8 shar"),
+            BotCommand("choose", "Tanlov"),
+            BotCommand("age", "Yosh"),
+            BotCommand("countdown", "Qolgan kunlar"),
+            BotCommand("todo", "Vazifalar"),
+            BotCommand("note", "Eslatma"),
+            BotCommand("poem", "She'r"),
+            BotCommand("summary", "Xulosa"),
             ]
         )
         await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
@@ -1166,6 +1589,37 @@ def main() -> None:
     app.add_handler(CommandHandler("podkast", podcast_command))
     app.add_handler(CommandHandler("stat", stats_command))
     app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CommandHandler("translate", translate_command))
+    app.add_handler(CommandHandler("wiki", wiki_command))
+    app.add_handler(CommandHandler("define", define_command))
+    app.add_handler(CommandHandler("quran", quran_command))
+    app.add_handler(CommandHandler("hijri", hijri_command))
+    app.add_handler(CommandHandler("crypto", crypto_command))
+    app.add_handler(CommandHandler("convert", convert_command))
+    app.add_handler(CommandHandler("quote", quote_command))
+    app.add_handler(CommandHandler("fact", fact_command))
+    app.add_handler(CommandHandler("joke", joke_command))
+    app.add_handler(CommandHandler("advice", advice_command))
+    app.add_handler(CommandHandler("trivia", trivia_command))
+    app.add_handler(CommandHandler("qr", qr_command))
+    app.add_handler(CommandHandler("time", world_time_command))
+    app.add_handler(CommandHandler("sun", sun_command))
+    app.add_handler(CommandHandler("password", password_command))
+    app.add_handler(CommandHandler("hash", hash_command))
+    app.add_handler(CommandHandler("base64", base64_command))
+    app.add_handler(CommandHandler("calc", calc_command))
+    app.add_handler(CommandHandler("dice", dice_command))
+    app.add_handler(CommandHandler("coin", coin_command))
+    app.add_handler(CommandHandler("8ball", eightball_command))
+    app.add_handler(CommandHandler("eightball", eightball_command))
+    app.add_handler(CommandHandler("choose", choose_command))
+    app.add_handler(CommandHandler("age", age_command))
+    app.add_handler(CommandHandler("countdown", countdown_command))
+    app.add_handler(CommandHandler("todo", todo_command))
+    app.add_handler(CommandHandler("note", note_command))
+    app.add_handler(CommandHandler("notes", note_command))
+    app.add_handler(CommandHandler("poem", poem_command))
+    app.add_handler(CommandHandler("summary", summary_command))
     app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^(menu:|del)"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
