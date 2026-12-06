@@ -849,24 +849,31 @@ async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 
 
 async def football_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    league = context.args[0] if context.args else "eng.1"
+    q = " ".join(context.args)
+    if not q:
+        await respond(update, context, "/futbol Manchester United  yoki  /futbol Premier League")
+        return
+    chat_id = update.effective_chat.id
+    prompt = (
+        f"Futbol bo'yicha so'rov: {q}. "
+        "Eng so'nggi o'yin natijalari, turnir jadvali yoki yangliklarni qisqa va aniq yoz (o'zbekcha)."
+    )
+    text = None
     try:
-        async with httpx.AsyncClient(timeout=20.0) as c:
-            r = await c.get(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard")
-            events = r.json().get("events", [])[:6]
-            if not events:
-                await respond(update, context, "bugun o'yin yo'q yoki liga topilmadi")
-                return
-            lines = ["Bugungi o'yinlar:"]
-            for ev in events:
-                comp = ev["competitions"][0]["competitors"]
-                home = comp[0]
-                away = comp[1]
-                lines.append(f"{home['team']['displayName']} {home.get('score','0')} : {away.get('score','0')} {away['team']['displayName']}")
-            await respond(update, context, "\n".join(lines))
+        resp = gemini_client.models.generate_content(
+            model=MODEL_ID,
+            contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
+            config=types.GenerateContentConfig(
+                system_instruction=build_system_instruction(chat_id),
+                tools=[types.Tool(google_search=types.GoogleSearch())],
+            ),
+        )
+        text = resp.text
     except Exception as e:
-        logger.error("Futbol xatosi: %s", e)
-        await respond(update, context, "ma'lumot topilmadi")
+        logger.error("Futbol (Google) xatosi: %s", e)
+    if not text:
+        text = await ask_ai(chat_id, prompt)
+    await respond(update, context, text or "ma'lumot topilmadi")
 
 
 async def plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
