@@ -383,7 +383,8 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "Qo'shimcha:\n"
         "/qidir <so'z> — Google+YouTube havolasi\n/ovozlash <matn> — matnni ovoz qilish\n"
         "/qisqartir <link> — havolani qisqartirish\n/soglik <shahar> — havo sifati\n"
-        "/qimmat oltin|bitcoin — qimmat/xabar\n/futbol — futbol natijalari\n"
+        "/qimmat oltin|bitcoin — qimmat/xabar\n/futbol <jamoa> — futbol natijalari\n"
+        "/yanglik [mavzu] — so'nggi 10 ta yanglik\n"
         "/reja <mavzu> — biznes reja\n/xarajat_hisobot — oylik hisobot\n"
         "/mijoz <ism> <izoh> — mijoz qo'shish\n/mijozlar — mijozlar ro'yxati\n"
         "/hikoya — hikoya\n/topishmoq — topishmoq\n/kinopoisk — film tavsiyasi\n"
@@ -849,13 +850,7 @@ async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         await respond(update, context, "ma'lumot topilmadi")
 
 
-async def football_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = " ".join(context.args)
-    if not q:
-        await respond(update, context, "/futbol Barcelona  yoki  /futbol Premier League")
-        return
-    query = f"{q} futbol natija yanglik"
-    items = []
+async def fetch_news(query: str, limit: int = 10) -> list:
     for hl, gl, ceid in (("uz", "UZ", "UZ:uz"), ("en", "US", "US:en"), ("ru", "RU", "RU:ru")):
         try:
             async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as c:
@@ -865,11 +860,35 @@ async def football_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                     headers={"User-Agent": "Mozilla/5.0"},
                 )
                 root = ET.fromstring(r.content)
-                items = root.findall(".//item")[:6]
+                items = root.findall(".//item")[:limit]
             if items:
-                break
+                return items
         except Exception as e:
-            logger.error("Futbol yanglik xatosi (%s): %s", hl, e)
+            logger.error("Yanglik xatosi (%s): %s", hl, e)
+    return []
+
+
+async def yanglik_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = " ".join(context.args)
+    query = q if q else "O'zbekiston dunyo so'nggi yangliklar"
+    items = await fetch_news(query, 10)
+    if not items:
+        await respond(update, context, "yanglik topilmadi. Boshqa mavzu bilan urinib ko'r.")
+        return
+    lines = [f"{q or 'So\'nggi'} yangliklar:"]
+    for it in items:
+        title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip()
+        lines.append(f"• {title}\n  {link}")
+    await respond(update, context, "\n\n".join(lines))
+
+
+async def football_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = " ".join(context.args)
+    if not q:
+        await respond(update, context, "/futbol Barcelona  yoki  /futbol Premier League")
+        return
+    items = await fetch_news(f"{q} futbol natija yanglik", 10)
     if not items:
         await respond(update, context, "yanglik topilmadi. Boshqa nom bilan urinib ko'r.")
         return
@@ -1088,6 +1107,7 @@ async def post_init(app: Application) -> None:
             BotCommand("soglik", "Havo sifati (AQI)"),
             BotCommand("qimmat", "Oltin/kurs/bitcoin"),
             BotCommand("futbol", "Futbol natijalari"),
+            BotCommand("yanglik", "So'nggi yangliklar (10 ta)"),
             BotCommand("reja", "Biznes/loyiha rejasi"),
             BotCommand("xarajat_hisobot", "Oylik xarajat hisoboti"),
             BotCommand("mijoz", "Mijoz qo'shish"),
@@ -1135,6 +1155,7 @@ def main() -> None:
     app.add_handler(CommandHandler("soglik", health_command))
     app.add_handler(CommandHandler("qimmat", price_command))
     app.add_handler(CommandHandler("futbol", football_command))
+    app.add_handler(CommandHandler("yanglik", yanglik_command))
     app.add_handler(CommandHandler("reja", plan_command))
     app.add_handler(CommandHandler("xarajat_hisobot", expense_report_command))
     app.add_handler(CommandHandler("mijoz", client_add_command))
