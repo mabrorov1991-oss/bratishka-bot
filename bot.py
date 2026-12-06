@@ -6,7 +6,7 @@ import threading
 from io import BytesIO
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
-from urllib.parse import quote
+from urllib.parse import quote, quote_plus
 import httpx
 from dotenv import load_dotenv
 from google import genai
@@ -43,6 +43,7 @@ ELEVENLABS_VOICE_ID = os.getenv("ELEVENLABS_VOICE_ID", "JBFqnCBsd6RMkjVDRZzb")
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 OPENROUTER_API_KEY = os.getenv("OPENROUTER_API_KEY")
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 
 if not TELEGRAM_TOKEN or not GEMINI_API_KEY:
     raise ValueError("XATO: .env faylida TELEGRAM_BOT_TOKEN yoki GEMINI_API_KEY topilmadi!")
@@ -81,6 +82,10 @@ with db_lock:
         );
         CREATE TABLE IF NOT EXISTS settings (
             chat_id INTEGER PRIMARY KEY, lang TEXT
+        );
+        CREATE TABLE IF NOT EXISTS clients (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER, name TEXT, info TEXT, ts REAL
         );
         """
     )
@@ -315,13 +320,18 @@ async def send_reply(update: Update, context: ContextTypes.DEFAULT_TYPE, text: s
             else:
                 return await message.reply_voice(voice=voice_file)
     if update.business_message and message.business_connection_id:
-        return await context.bot.send_message(chat_id=update.effective_chat.id, text=text, business_connection_id=message.business_connection_id)
+        return await context.bot.send_message(chat_id=update.effective_chat.id, text=text, business_connection_id=message.business_connection_id, reply_markup=delete_button())
     else:
-        return await message.reply_text(text)
+        return await message.reply_text(text, reply_markup=delete_button())
+
+
+def delete_button() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup([[InlineKeyboardButton("O'chir", callback_data="del")]])
 
 
 async def respond(update: Update, context: ContextTypes.DEFAULT_TYPE, text: str, **kwargs):
     """Javob yuboradi va oxirgi bot xabarini eslab qoladi (/ochir, /tahrir uchun)."""
+    kwargs.setdefault("reply_markup", delete_button())
     msg = await update.message.reply_text(text, **kwargs)
     if update.effective_chat:
         last_bot_message[update.effective_chat.id] = msg.message_id
@@ -369,7 +379,15 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/eslatma <vaqt> <ish> — eslatma\n/bugun — bugungi reja\n"
         "/hisob — xarajatlar\n/tanlov — maslahat\n"
         "/ochir — oxirgi javobni o'chirish\n/tozala — xotirani tozalash\n\n"
-        "Pastdagi tugmalar orqali ham foydalanishing mumkin."
+        "Qo'shimcha:\n"
+        "/qidir <so'z> — Google+YouTube havolasi\n/ovozlash <matn> — matnni ovoz qilish\n"
+        "/qisqartir <link> — havolani qisqartirish\n/soglik <shahar> — havo sifati\n"
+        "/qimmat oltin|bitcoin — qimmat/xabar\n/futbol — futbol natijalari\n"
+        "/reja <mavzu> — biznes reja\n/xarajat_hisobot — oylik hisobot\n"
+        "/mijoz <ism> <izoh> — mijoz qo'shish\n/mijozlar — mijozlar ro'yxati\n"
+        "/hikoya — hikoya\n/topishmoq — topishmoq\n/kinopoisk — film tavsiyasi\n"
+        "/podkast <mavzu> — podkast\n/stat — statistika\n\n"
+        "Rasm yuborsang — tahlil qilaman. Pastdagi tugmalar orqali ham foydalanish mumkin."
     )
     await respond(update, context, text, reply_markup=main_menu_keyboard())
 
@@ -377,6 +395,12 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
 async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
     await query.answer()
+    if query.data == "del":
+        try:
+            await query.delete_message()
+        except Exception as e:
+            logger.error("Tugma orqali o'chirish xatosi: %s", e)
+        return
     action = query.data.split(":", 1)[1]
     chat_id = update.effective_chat.id
     if action == "search":
@@ -470,6 +494,17 @@ DUOS = [
     "Ey Robbim! Menga hikmat ato et va meni solihlar zinasiga qo'sh. (Naml 27)",
     "Ey Robbim! Men o'zimga zug'lat etilgan ishlarda xatoga yo'l qo'ysam, meni kechir. (Baqara 286)",
     "Ey Robbimiz! Bizga sabr ato et, oyoqlarimizni mahkam qil va kofir qawmga qarshi bizga yordam ber. (Baqara 286)",
+]
+
+PROVERBS = [
+    "Yetti o'lchab, bir kes.",
+    "Dala dastasi, jona dastasi.",
+    "Mehnat qilsang — rohat ko'rasan.",
+    "Ilm — yorug'lik, jaholat — zulmat.",
+    "Sabring chidamli bo'lsin, ishning bajarilishiga ishonch hosil qil.",
+    "Ota — bolaga, bola — elga o'xshasin.",
+    "Harakatda baraka bor.",
+    "Vaqting ketar — baxting ketar.",
 ]
 
 
@@ -644,6 +679,9 @@ async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         lines.append(f"Xarajat: {total:.2f} so'm ({len(exp)} ta)")
     if len(lines) == 1:
         lines.append("Bugun reja bo'sh.")
+    import random
+    lines.append("")
+    lines.append(f"Iqtibos: {random.choice(PROVERBS)}")
     await respond(update, context, "\n".join(lines))
 
 
@@ -707,6 +745,242 @@ async def edit_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     except Exception as e:
         logger.error("Tahrirlash xatosi: %s", e)
         await respond(update, context, "tahrirlab bo'lmadi")
+
+
+# ---- Qo'shimcha buyruqlar ----
+async def search_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    q = " ".join(context.args)
+    if not q:
+        await respond(update, context, "/qidir interstellar")
+        return
+    g = "https://www.google.com/search?q=" + quote_plus(q)
+    y = "https://www.youtube.com/results?search_query=" + quote_plus(q)
+    markup = InlineKeyboardMarkup([[InlineKeyboardButton("Google", url=g), InlineKeyboardButton("YouTube", url=y)]])
+    await respond(update, context, f"{q} — qidiruv havolalari:", reply_markup=markup)
+
+
+async def voice_text_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    t = " ".join(context.args)
+    if not t:
+        await respond(update, context, "/ovozlash salom bratishka")
+        return
+    audio = await text_to_speech(t)
+    if audio:
+        await update.message.reply_voice(BytesIO(audio))
+    else:
+        await respond(update, context, "ovozlashtirib bo'lmadi")
+
+
+async def shorten_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    url = context.args[0] if context.args else ""
+    if not url:
+        await respond(update, context, "/qisqartir https://example.com")
+        return
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as c:
+            r = await c.get("https://is.gd/create.php", params={"format": "simple", "url": url})
+            if r.status_code == 200 and r.text.startswith("http"):
+                await respond(update, context, f"Qisqa havola: {r.text}")
+            else:
+                await respond(update, context, "qisqartirib bo'lmadi")
+    except Exception as e:
+        logger.error("Qisqartirish xatosi: %s", e)
+        await respond(update, context, "qisqartirib bo'lmadi")
+
+
+async def health_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    city = " ".join(context.args)
+    if not city:
+        await respond(update, context, "/soglik Toshkent")
+        return
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            g = await c.get("https://geocoding-api.open-meteo.com/v1/search", params={"name": city, "count": 1, "format": "json"})
+            results = g.json().get("results")
+            if not results:
+                await respond(update, context, "shahar topilmadi")
+                return
+            loc = results[0]
+            a = await c.get(
+                "https://air-quality-api.open-meteo.com/v1/air-quality",
+                params={"latitude": loc["latitude"], "longitude": loc["longitude"], "current": "us_aqi"},
+            )
+            aqi = a.json().get("current", {}).get("us_aqi")
+            if aqi is None:
+                await respond(update, context, "ma'lumot topilmadi")
+                return
+            if aqi <= 50:
+                lvl = "toza, havo yaxshi"
+            elif aqi <= 100:
+                lvl = "o'rtacha"
+            elif aqi <= 150:
+                lvl = "sezgur odamlar uchun noqulay"
+            elif aqi <= 200:
+                lvl = "noqulay"
+            else:
+                lvl = "xavfli"
+            await respond(update, context, f"{loc['name']}: AQI {aqi:.0f} — {lvl}")
+    except Exception as e:
+        logger.error("Havo sifati xatosi: %s", e)
+        await respond(update, context, "ma'lumot topilmadi")
+
+
+async def price_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    what = " ".join(context.args).lower()
+    if not what:
+        await respond(update, context, "/qimmat oltin  yoki  /qimmat bitcoin")
+        return
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            if "bitcoin" in what or "btc" in what or "kript" in what:
+                r = await c.get("https://api.coingecko.com/api/v3/simple/price", params={"ids": "bitcoin", "vs_currencies": "usd,uzs"})
+                usd = r.json()["bitcoin"]["usd"]
+                uzs = r.json()["bitcoin"].get("uzs")
+                await respond(update, context, f"Bitcoin: ${usd:,.0f}" + (f" ({uzs:,.0f} UZS)" if uzs else ""))
+            elif "oltin" in what or "gold" in what or "xau" in what:
+                r = await c.get("https://api.gold-api.com/price/XAU")
+                price = r.json().get("price")
+                await respond(update, context, f"Oltin (1 uns): ${price:,.2f}" if price else "ma'lumot topilmadi")
+            else:
+                await respond(update, context, await get_currency())
+    except Exception as e:
+        logger.error("Qimmat xatosi: %s", e)
+        await respond(update, context, "ma'lumot topilmadi")
+
+
+async def football_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    league = context.args[0] if context.args else "eng.1"
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as c:
+            r = await c.get(f"https://site.api.espn.com/apis/site/v2/sports/soccer/{league}/scoreboard")
+            events = r.json().get("events", [])[:6]
+            if not events:
+                await respond(update, context, "bugun o'yin yo'q yoki liga topilmadi")
+                return
+            lines = ["Bugungi o'yinlar:"]
+            for ev in events:
+                comp = ev["competitions"][0]["competitors"]
+                home = comp[0]
+                away = comp[1]
+                lines.append(f"{home['team']['displayName']} {home.get('score','0')} : {away.get('score','0')} {away['team']['displayName']}")
+            await respond(update, context, "\n".join(lines))
+    except Exception as e:
+        logger.error("Futbol xatosi: %s", e)
+        await respond(update, context, "ma'lumot topilmadi")
+
+
+async def plan_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    topic = " ".join(context.args) or "yangi biznes"
+    text = await ask_ai(update.effective_chat.id, f"{topic} uchun batafsil biznes/loyiha rejasi yoz: bosqichlar, kerakli xarajat, mumkin bo'lgan foyda.")
+    await respond(update, context, text)
+
+
+async def expense_report_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id = update.effective_chat.id
+    now = datetime.now()
+    start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
+    with db_lock:
+        rows = conn.execute("SELECT amount, category FROM expenses WHERE chat_id=? AND ts>=? ORDER BY ts", (chat_id, start)).fetchall()
+    if not rows:
+        await respond(update, context, "bu oy xarajat yo'q")
+        return
+    total = sum(r["amount"] for r in rows)
+    by_cat: dict[str, float] = defaultdict(float)
+    for r in rows:
+        by_cat[r["category"]] += r["amount"]
+    lines = [f"{now.strftime('%B %Y')} xarajat hisoboti:", f"Jami: {total:.0f} so'm", ""]
+    for cat, amt in sorted(by_cat.items(), key=lambda x: -x[1]):
+        bar = "#" * max(1, int(amt / total * 20))
+        lines.append(f"{cat}: {amt:.0f} {bar}")
+    await respond(update, context, "\n".join(lines))
+
+
+async def client_add_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if len(context.args) < 2:
+        await respond(update, context, "/mijoz Ism telefon yoki izoh")
+        return
+    name = context.args[0]
+    info = " ".join(context.args[1:])
+    with db_lock:
+        conn.execute("INSERT INTO clients(chat_id, name, info, ts) VALUES(?,?,?,?)", (update.effective_chat.id, name, info, time.time()))
+        conn.commit()
+    await respond(update, context, f"Mijoz qo'shildi: {name} — {info}")
+
+
+async def client_list_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    with db_lock:
+        rows = conn.execute("SELECT name, info FROM clients WHERE chat_id=? ORDER BY id DESC", (update.effective_chat.id,)).fetchall()
+    if not rows:
+        await respond(update, context, "mijozlar yo'q. /mijoz Ism telefon")
+        return
+    lines = [f"Mijozlar ({len(rows)} ta):"]
+    for r in rows[:20]:
+        lines.append(f"  {r['name']} — {r['info']}")
+    await respond(update, context, "\n".join(lines))
+
+
+async def story_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = await ask_ai(update.effective_chat.id, "Qisqa, qiziqarli hikoya yoki ertak yoz (o'zbekcha, 100-150 so'z).")
+    await respond(update, context, text)
+
+
+async def riddle_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = await ask_ai(update.effective_chat.id, "Bitta qiziqarli topishmoq ber va oxirida javobini ham 'Javob:' deb yoz.")
+    await respond(update, context, text)
+
+
+async def movie_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    text = await ask_ai(update.effective_chat.id, "5 ta tavsiya qilingan film ro'yxati: nomi + qisqa tavsif + janri.")
+    await respond(update, context, text)
+
+
+async def podcast_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    t = " ".join(context.args) or "Bratishka podkasti"
+    script = await ask_ai(update.effective_chat.id, f"{t} haqida qisqa podkast matni yoz (40-60 so'z).")
+    audio = await text_to_speech(script)
+    if audio:
+        await update.message.reply_voice(BytesIO(audio))
+    else:
+        await respond(update, context, script)
+
+
+async def stats_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    with db_lock:
+        users = conn.execute("SELECT COUNT(DISTINCT chat_id) AS c FROM history").fetchone()["c"]
+        msgs = conn.execute("SELECT COUNT(*) AS c FROM history").fetchone()["c"]
+        clients = conn.execute("SELECT COUNT(*) AS c FROM clients").fetchone()["c"]
+    await respond(update, context, f"Statistika:\nFoydalanuvchilar: {users}\nXabarlar: {msgs}\nMijozlar: {clients}")
+
+
+async def admin_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if ADMIN_ID and update.effective_user.id != ADMIN_ID:
+        await respond(update, context, "bu buyruq faqat admin uchun")
+        return
+    await stats_command(update, context)
+
+
+async def handle_photo(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if not message.photo:
+        return
+    chat_id = update.effective_chat.id
+    await message.reply_text("rasmni tahlil qilyapti...")
+    try:
+        file = await context.bot.get_file(message.photo[-1].file_id)
+        buf = BytesIO()
+        await file.download_to_memory(buf)
+        image_part = types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg")
+        resp = gemini_client.models.generate_content(
+            model=MODEL_ID,
+            contents=[types.Content(role="user", parts=[image_part, types.Part.from_text(text="Bu rasmni qisqacha tahlil qil (o'zbekcha).")])],
+            config=types.GenerateContentConfig(system_instruction=build_system_instruction(chat_id)),
+        )
+        reply = resp.text or "rasmni tushunolmadim"
+    except Exception as e:
+        logger.error("Rasm tahlili xatosi: %s", e)
+        reply = "rasmni tahlil qilib bo'lmadi"
+    sent = await message.reply_text(reply, reply_markup=delete_button())
+    last_bot_message[chat_id] = sent.message_id
 
 
 # ---- Asosiy xabar ----
@@ -796,6 +1070,22 @@ async def post_init(app: Application) -> None:
             BotCommand("tanlov", "Maslahat"),
             BotCommand("ochir", "Oxirgi javobni o'chirish"),
             BotCommand("tozala", "Xotirani tozalash"),
+            BotCommand("qidir", "Google + YouTube qidiruv"),
+            BotCommand("ovozlash", "Matnni ovozga aylantirish"),
+            BotCommand("qisqartir", "Havolani qisqartirish"),
+            BotCommand("soglik", "Havo sifati (AQI)"),
+            BotCommand("qimmat", "Oltin/kurs/bitcoin"),
+            BotCommand("futbol", "Futbol natijalari"),
+            BotCommand("reja", "Biznes/loyiha rejasi"),
+            BotCommand("xarajat_hisobot", "Oylik xarajat hisoboti"),
+            BotCommand("mijoz", "Mijoz qo'shish"),
+            BotCommand("mijozlar", "Mijozlar ro'yxati"),
+            BotCommand("hikoya", "Hikoya/ertak"),
+            BotCommand("topishmoq", "Topishmoq"),
+            BotCommand("kinopoisk", "Film tavsiyasi"),
+            BotCommand("podkast", "Podkast ovozlashtirish"),
+            BotCommand("stat", "Statistika"),
+            BotCommand("admin", "Admin panel"),
             ]
         )
         await app.bot.set_chat_menu_button(menu_button=MenuButtonCommands())
@@ -827,8 +1117,25 @@ def main() -> None:
     app.add_handler(CommandHandler("tanlov", choice_command))
     app.add_handler(CommandHandler("ochir", delete_command))
     app.add_handler(CommandHandler("tahrir", edit_command))
-    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^menu:"))
+    app.add_handler(CommandHandler("qidir", search_command))
+    app.add_handler(CommandHandler("ovozlash", voice_text_command))
+    app.add_handler(CommandHandler("qisqartir", shorten_command))
+    app.add_handler(CommandHandler("soglik", health_command))
+    app.add_handler(CommandHandler("qimmat", price_command))
+    app.add_handler(CommandHandler("futbol", football_command))
+    app.add_handler(CommandHandler("reja", plan_command))
+    app.add_handler(CommandHandler("xarajat_hisobot", expense_report_command))
+    app.add_handler(CommandHandler("mijoz", client_add_command))
+    app.add_handler(CommandHandler("mijozlar", client_list_command))
+    app.add_handler(CommandHandler("hikoya", story_command))
+    app.add_handler(CommandHandler("topishmoq", riddle_command))
+    app.add_handler(CommandHandler("kinopoisk", movie_command))
+    app.add_handler(CommandHandler("podkast", podcast_command))
+    app.add_handler(CommandHandler("stat", stats_command))
+    app.add_handler(CommandHandler("admin", admin_command))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^(menu:|del)"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    app.add_handler(MessageHandler(filters.PHOTO, handle_photo))
     app.add_handler(MessageHandler(filters.UpdateType.BUSINESS_MESSAGE & filters.TEXT & ~filters.COMMAND, handle_message))
     logger.info("Bratishka bot ishga tushdi...")
     app.run_polling(allowed_updates=Update.ALL_TYPES)
