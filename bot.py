@@ -13,6 +13,8 @@ import re
 import random
 import html
 import string
+import functools
+from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from io import BytesIO
 from collections import defaultdict, deque
 from datetime import datetime, timedelta
@@ -1567,7 +1569,27 @@ async def post_init(app: Application) -> None:
         logger.error("Menyu sozlash xatosi: %s", e)
 
 
+def start_webapp_server() -> None:
+    """webapp papkasini PORT orqali statik server qilib beradi (Mini App uchun)."""
+    try:
+        port = int(os.getenv("PORT", "8080"))
+        webapp_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "webapp")
+        handler = functools.partial(SimpleHTTPRequestHandler, directory=webapp_dir)
+        server = ThreadingHTTPServer(("0.0.0.0", port), handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        logger.info("Mini App server %s portda ishga tushdi", port)
+    except Exception as e:
+        logger.error("Mini App server xatosi: %s", e)
+
+
 def main() -> None:
+    start_webapp_server()
+    # Railway public domeni bo'lsa, Mini App havolasini avtomatik hisoblaymiz
+    global WEBAPP_URL
+    if not WEBAPP_URL:
+        domain = os.getenv("RAILWAY_PUBLIC_DOMAIN", "")
+        if domain:
+            WEBAPP_URL = f"https://{domain}/"
     app = Application.builder().token(TELEGRAM_TOKEN).post_init(post_init).build()
     app.add_handler(CommandHandler("start", start_command))
     app.add_handler(CommandHandler("tozala", clear_command))
