@@ -14,6 +14,7 @@ import random
 import html
 import string
 import functools
+import re
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from io import BytesIO
 from collections import defaultdict, deque
@@ -416,7 +417,7 @@ async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         "/translate /wiki /define /quran /hijri /crypto /convert\n"
         "/quote /fact /joke /advice /trivia /qr /time /sun\n"
         "/password /hash /base64 /calc /dice /coin /eightball /choose\n"
-        "/age /countdown /todo /note /poem /summary\n"
+        "/age /countdown /todo /note /poem /summary /tahlil\n"
         "/game — 22 ta o'yin (retro, simulyator, sport, puzzle, quiz, cards)\n\n"
         "Rasm yuborsang — tahlil qilaman. Pastdagi tugmalar orqali ham foydalanish mumkin."
     )
@@ -1442,6 +1443,13 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     if bot_username:
         user_text = user_text.replace(f"@{bot_username}", "").strip()
 
+    # Havola bo'lsa — tahlil qil
+    urls = URL_RE.findall(user_text)
+    if urls and not user_text.startswith("/"):
+        # Faqat birinchi havolani tahlil qilamiz
+        await analyze_url(update, context, urls[0])
+        return
+
     add_history(chat_id, "user", user_text)
     try:
         config_kwargs = {"system_instruction": build_system_instruction(chat_id)}
@@ -1556,6 +1564,7 @@ async def post_init(app: Application) -> None:
             BotCommand("note", "Eslatma"),
             BotCommand("poem", "She'r"),
             BotCommand("summary", "Xulosa"),
+            BotCommand("tahlil", "Havolani tahlil qilish"),
             BotCommand("game", "O'yinlar (22 ta)"),
             ]
         )
@@ -1569,7 +1578,69 @@ async def post_init(app: Application) -> None:
         logger.error("Menyu sozlash xatosi: %s", e)
 
 
-def start_webapp_server() -> None:
+URL_RE = re.compile(r'https?://[^\s]+')
+
+
+async def fetch_url_content(url: str) -> str | None:
+    """Havola mazmunini o'qiydi (matn qismidan)."""
+    try:
+        async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as c:
+            r = await c.get(url, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code != 200:
+                return None
+            # HTML dan matnni ajratib olish
+            text = re.sub(r'<script[^>]*>.*?</script>', '', r.text, flags=re.DOTALL)
+            text = re.sub(r'<style[^>]*>.*?</style>', '', text, flags=re.DOTALL)
+            text = re.sub(r'<[^>]+>', ' ', text)
+            text = re.sub(r'\s+', ' ', text)
+            return text[:8000]  # Chegaralash
+    except Exception as e:
+        logger.error("URL o'qish xatosi (%s): %s", url, e)
+        return None
+
+
+async def analyze_url(update: Update, context: ContextTypes.DEFAULT_TYPE, url: str) -> None:
+    """Havolani tahlil qiladi va javob beradi."""
+    await update.message.reply_text("Havolani o'qiyapman...")
+    content = await fetch_url_content(url)
+    if not content:
+        await respond(update, context, "Havolani o'qib bo'lmadi yoki mazmun topilmadi.")
+        return
+    chat_id = update.effective_chat.id
+    prompt = (
+        f"Quyidagi havola mazmunini qisqacha xulosa qil va shaxsiy fikr/fikr-mulohaza bildir (o'zbekcha).\n"
+        f"Havola: {url}\n\n"
+        f"Mazmun:\n{content}"
+    )
+    try:
+        resp = gemini_client.models.generate_content(
+            model=MODEL_ID,
+            contents=[types.Content(role="user", parts=[types.Part.from_text(text=prompt)])],
+            config=types.GenerateContentConfig(system_instruction=build_system_instruction(chat_id)),
+        )
+        reply = resp.text or "Tahlil qilib bo'lmadi."
+    except Exception as e:
+        logger.error("Gemini tahlil xatosi: %s", e)
+        reply = await ask_ai(chat_id, prompt) or "Tahlil qilib bo'lmadi."
+    await respond(update, context, reply)
+
+
+async def url_analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """`/tahlil <havola>` — havolani tahlil qilish."""
+    url = context.args[0] if context.args else ""
+    if not url:
+        # Reply qilingan xabardan havolani olish
+        reply_msg = update.effective_message.reply_to_message
+        if reply_msg and reply_msg.text:
+            urls = URL_RE.findall(reply_msg.text)
+            if urls:
+                url = urls[0]
+    if not url:
+        await respond(update, context, "/tahlil https://example.com")
+        return
+    if not url.startswith("http"):
+        url = "https://" + url
+    await analyze_url(update, context, url)
     """webapp papkasini PORT orqali statik server qilib beradi (Mini App uchun)."""
     try:
         port = int(os.getenv("PORT", "8080"))
@@ -1661,6 +1732,7 @@ def main() -> None:
     app.add_handler(CommandHandler("notes", note_command))
     app.add_handler(CommandHandler("poem", poem_command))
     app.add_handler(CommandHandler("summary", summary_command))
+    app.add_handler(CommandHandler("tahlil", url_analyze_command))
     app.add_handler(CommandHandler("game", game_command))
     app.add_handler(CommandHandler("games", game_command))
     app.add_handler(CallbackQueryHandler(games.handle_callback, pattern=r"^g:"))
