@@ -1641,6 +1641,9 @@ async def url_analyze_command(update: Update, context: ContextTypes.DEFAULT_TYPE
     if not url.startswith("http"):
         url = "https://" + url
     await analyze_url(update, context, url)
+
+
+def start_webapp_server() -> None:
     """webapp papkasini PORT orqali statik server qilib beradi (Mini App uchun)."""
     try:
         port = int(os.getenv("PORT", "8080"))
